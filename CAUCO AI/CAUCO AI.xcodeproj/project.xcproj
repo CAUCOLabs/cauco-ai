@@ -10,10 +10,20 @@
       "Base",
     ],
   },
+  "packages": [
+    {
+      "kind": "remote",
+      "repository": "https://github.com/swiftlang/swift-markdown.git",
+      "version": {
+        "up-to-next-major-version": "0.9.0",
+      },
+    },
+  ],
   "files": [
     { "kind": "folder", "path": "CAUCO AI", "target-membership": [ "CAUCO AI" ] },
     { "kind": "folder", "path": "CAUCO AITests", "target-membership": [ "CAUCO AITests" ] },
     { "kind": "folder", "path": "CAUCO AIUITests", "target-membership": [ "CAUCO AIUITests" ] },
+    { "kind": "group", "name": "Frameworks" },
     {
       "kind": "group",
       "name": "Products",
@@ -34,6 +44,13 @@
         "compile-sources",
         "frameworks",
         "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": "swift-markdown",
+          "product-name": "Markdown",
+          "build-phase": { "build-phase": "frameworks" },
+        },
       ],
       "build-settings": {
         "ASSETCATALOG_COMPILER_APPICON_NAME": "AppIcon",

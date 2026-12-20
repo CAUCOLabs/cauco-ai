@@ -3,12 +3,37 @@ import SwiftUI
 struct ContentView: View {
     @State private var viewModel = ChatViewModel()
 
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
     var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            sidebar
+                .navigationSplitViewColumnWidth(
+                    min: 180,
+                    ideal: 220,
+                    max: 300
+                )
+        } detail: {
+            chatPanel
+        }
+        .navigationSplitViewStyle(.balanced)
+        .frame(minWidth: 850, minHeight: 550)
+    }
+
+    private var sidebar: some View {
+        List {
+            Section("Conversations") {
+                Label("Current conversation", systemImage: "bubble.left")
+                    .foregroundStyle(.primary)
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationTitle("CAUCO AI")
+    }
+
+    private var chatPanel: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("CAUCO AI")
-                    .font(.headline)
-
                 Spacer()
 
                 Circle()
@@ -23,6 +48,35 @@ struct ContentView: View {
 
             Divider()
 
+            if viewModel.messages.isEmpty {
+                welcomeView
+            } else {
+                conversationView
+            }
+
+            Divider()
+
+            composer
+        }
+    }
+
+    private var welcomeView: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 42, weight: .light))
+                .foregroundStyle(.secondary)
+
+            Text("How can I help you?")
+                .font(.system(size: 28, weight: .semibold))
+
+            Text("Private. Local. Intelligent.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var conversationView: some View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
@@ -32,12 +86,18 @@ struct ContentView: View {
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
 
-                                Text(message.content)
-                                    .textSelection(.enabled)
-                                    .frame(
-                                        maxWidth: .infinity,
-                                        alignment: .leading
+                                if message.isUser {
+                                    Text(message.content)
+                                        .textSelection(.enabled)
+                                        .frame(
+                                            maxWidth: .infinity,
+                                            alignment: .leading
+                                        )
+                                } else {
+                                    MarkdownMessageView(
+                                        content: message.content
                                     )
+                                }
                             }
                             .id(message.id)
                         }
@@ -58,33 +118,60 @@ struct ContentView: View {
                 }
             }
 
-            Divider()
+    }
 
-            HStack {
-                TextField("Ask anything...", text: $viewModel.prompt)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit {
-                        viewModel.sendMessage()
-                    }
 
-                Button {
-                    viewModel.sendMessage()
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 24))
-                }
-                .buttonStyle(.plain)
-                .disabled(
-                    viewModel.isGenerating ||
-                    !viewModel.isModelAvailable ||
-                    viewModel.prompt.trimmingCharacters(
-                        in: .whitespacesAndNewlines
-                    ).isEmpty
+    private var composer: some View {
+        VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField(
+                    "Ask anything...",
+                    text: $viewModel.prompt,
+                    axis: .vertical
                 )
+                .textFieldStyle(.plain)
+                .font(.system(size: 15))
+                .lineLimit(2...8)
+
+                HStack {
+                    Spacer()
+
+                    Button {
+                        viewModel.sendMessage()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 30))
+                    }
+                    .buttonStyle(.plain)
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .disabled(
+                        viewModel.isGenerating ||
+                        !viewModel.isModelAvailable ||
+                        viewModel.prompt.trimmingCharacters(
+                            in: .whitespacesAndNewlines
+                        ).isEmpty
+                    )
+                    .help("Send message (Command + Return)")
+                }
             }
-            .padding()
+            .padding(16)
+            .background(
+                .quaternary.opacity(0.35),
+                in: RoundedRectangle(cornerRadius: 18)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(.secondary.opacity(0.2))
+            }
+
+            Text("Powered by Apple Foundation Models")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        .frame(minWidth: 700, minHeight: 500)
+        .frame(maxWidth: 800)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 16)
+        .frame(maxWidth: .infinity)
     }
 }
 
