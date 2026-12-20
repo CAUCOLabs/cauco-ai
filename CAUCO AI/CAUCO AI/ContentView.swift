@@ -1,18 +1,7 @@
 import SwiftUI
-import FoundationModels
 
 struct ContentView: View {
-    @State private var prompt = ""
-    @State private var messages: [ChatMessage] = []
-    @State private var isGenerating = false
-    @State private var errorMessage: String?
-    @State private var session = LanguageModelSession(
-        model: SystemLanguageModel.default
-    )
-
-    private var model: SystemLanguageModel {
-        SystemLanguageModel.default
-    }
+    @State private var viewModel = ChatViewModel()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,10 +12,10 @@ struct ContentView: View {
                 Spacer()
 
                 Circle()
-                    .fill(model.isAvailable ? Color.green : Color.red)
+                    .fill(viewModel.isModelAvailable ? Color.green : Color.red)
                     .frame(width: 8, height: 8)
 
-                Text(model.isAvailable ? "Local model ready" : "Unavailable")
+                Text(viewModel.isModelAvailable ? "Local model ready" : "Unavailable")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -37,7 +26,7 @@ struct ContentView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 20) {
-                        ForEach(messages) { message in
+                        ForEach(viewModel.messages) { message in
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(message.isUser ? "You" : "CAUCO AI")
                                     .font(.caption.bold())
@@ -53,7 +42,7 @@ struct ContentView: View {
                             .id(message.id)
                         }
 
-                        if let errorMessage {
+                        if let errorMessage = viewModel.errorMessage {
                             Text(errorMessage)
                                 .foregroundStyle(.red)
                         }
@@ -64,7 +53,7 @@ struct ContentView: View {
                     }
                     .padding(24)
                 }
-                .onChange(of: messages) {
+                .onChange(of: viewModel.messages) {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
@@ -72,23 +61,23 @@ struct ContentView: View {
             Divider()
 
             HStack {
-                TextField("Ask anything...", text: $prompt)
+                TextField("Ask anything...", text: $viewModel.prompt)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
-                        sendMessage()
+                        viewModel.sendMessage()
                     }
 
                 Button {
-                    sendMessage()
+                    viewModel.sendMessage()
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 24))
                 }
                 .buttonStyle(.plain)
                 .disabled(
-                    isGenerating ||
-                    !model.isAvailable ||
-                    prompt.trimmingCharacters(
+                    viewModel.isGenerating ||
+                    !viewModel.isModelAvailable ||
+                    viewModel.prompt.trimmingCharacters(
                         in: .whitespacesAndNewlines
                     ).isEmpty
                 )
@@ -97,60 +86,6 @@ struct ContentView: View {
         }
         .frame(minWidth: 700, minHeight: 500)
     }
-
-    private func sendMessage() {
-        let input = prompt.trimmingCharacters(
-            in: .whitespacesAndNewlines
-        )
-
-        guard !input.isEmpty,
-              !isGenerating,
-              model.isAvailable else {
-            return
-        }
-
-        prompt = ""
-        errorMessage = nil
-        isGenerating = true
-
-        messages.append(
-            ChatMessage(content: input, isUser: true)
-        )
-
-        let responseID = UUID()
-
-        messages.append(
-            ChatMessage(
-                id: responseID,
-                content: "",
-                isUser: false
-            )
-        )
-
-        Task { @MainActor in
-            defer { isGenerating = false }
-
-            do {
-                let stream = session.streamResponse(to: input)
-
-                for try await partial in stream {
-                    if let index = messages.firstIndex(
-                        where: { $0.id == responseID }
-                    ) {
-                        messages[index].content = partial.content
-                    }
-                }
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-}
-
-private struct ChatMessage: Identifiable, Equatable {
-    var id = UUID()
-    var content: String
-    let isUser: Bool
 }
 
 #Preview {
