@@ -15,7 +15,13 @@
       "kind": "remote",
       "repository": "https://github.com/swiftlang/swift-markdown.git",
       "version": {
-        "up-to-next-major-version": "0.9.0",
+        "version": "0.9.0",
+      },
+    }, {
+      "kind": "remote",
+      "repository": "https://github.com/appstefan/HighlightSwift.git",
+      "version": {
+        "version": "1.0.9",
       },
     },
   ],
@@ -47,6 +53,10 @@
       ],
       "package-product-members": [
         {
+          "package": "HighlightSwift",
+          "product-name": "HighlightSwift",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "package": "swift-markdown",
           "product-name": "Markdown",
           "build-phase": { "build-phase": "frameworks" },

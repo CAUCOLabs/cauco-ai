@@ -1,6 +1,7 @@
 import SwiftUI
 import Markdown
 import AppKit
+import HighlightSwift
 
 struct MarkdownMessageView: View {
     let content: String
@@ -76,6 +77,33 @@ private struct CodeBlockView: View {
     let language: String
     let code: String
 
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var highlight = Highlight()
+    @State private var highlightedCode: AttributedString?
+
+    private struct HighlightInput: Equatable {
+        let code: String
+        let language: String
+        let isDark: Bool
+    }
+
+    private var highlightInput: HighlightInput {
+        HighlightInput(
+            code: code,
+            language: language,
+            isDark: colorScheme == .dark
+        )
+    }
+
+    private var displayedCode: AttributedString {
+        if let highlightedCode,
+           String(highlightedCode.characters) == code {
+            return highlightedCode
+        }
+
+        return AttributedString(code)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -104,11 +132,53 @@ private struct CodeBlockView: View {
             Divider()
 
             ScrollView(.horizontal) {
-                Text(code)
+                Text(displayedCode)
                     .font(.system(size: 13, design: .monospaced))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(14)
+                    .task(id: highlightInput) {
+                        let input = highlightInput
+
+                        do {
+                            try await Task.sleep(
+                                nanoseconds: 100_000_000
+                            )
+
+                            guard !Task.isCancelled else {
+                                return
+                            }
+
+                            let result = try await highlight.attributedText(
+                                input.code,
+                                language: input.language.lowercased(),
+                                colors: input.isDark
+                                    ? .dark(.github)
+                                    : .light(.github)
+                            )
+
+                            guard !Task.isCancelled else {
+                                return
+                            }
+
+                            var restoredResult = result
+                            let resultText = String(result.characters)
+
+                            if resultText + "\n" == input.code {
+                                restoredResult.append(
+                                    AttributedString("\n")
+                                )
+                            }
+
+                            highlightedCode = restoredResult
+                        } catch {
+                            guard !Task.isCancelled else {
+                                return
+                            }
+
+                            highlightedCode = nil
+                        }
+                    }
             }
         }
         .background(Color.secondary.opacity(0.05))
