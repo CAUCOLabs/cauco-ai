@@ -61,13 +61,23 @@ final class ConversationRepository {
         let conversation = try requireConversation(id: conversationID)
         try fetchMessages(conversationID: conversationID).forEach(modelContext.delete)
         for (index, message) in messages.enumerated() {
-            let attachmentData = try? JSONEncoder().encode(message.attachments)
+            let attachmentData: Data?
+            if message.toolExecutions.isEmpty {
+                attachmentData = try? JSONEncoder().encode(message.attachments)
+            } else {
+                attachmentData = try? JSONEncoder().encode(MessageMetadata(attachments: message.attachments, toolExecutions: message.toolExecutions))
+            }
             modelContext.insert(ConversationMessage(id: message.id, conversation: conversation,
                 role: message.isUser ? "user" : "assistant", content: message.content, sortOrder: index, attachmentData: attachmentData))
         }
         conversation.transcriptData = transcriptData
         conversation.modifiedAt = .now
         try save()
+    }
+
+    private struct MessageMetadata: Codable {
+        let attachments: [ChatAttachment]
+        let toolExecutions: [ToolExecution]
     }
 
     func fetchTranscript(conversationID: UUID) throws -> Data? { try requireConversation(id: conversationID).transcriptData }

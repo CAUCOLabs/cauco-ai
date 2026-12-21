@@ -117,6 +117,11 @@ struct ContentView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                if viewModel.isGenerating, let toolActivityText = viewModel.toolActivityText {
+                    Label(toolActivityText, systemImage: "function")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding()
 
@@ -172,6 +177,15 @@ struct ContentView: View {
                                             alignment: .leading
                                         )
                                 } else {
+                                    if !message.toolExecutions.isEmpty {
+                                        DisclosureGroup("Calculator activity") {
+                                            ForEach(message.toolExecutions) { execution in
+                                                Text(execution.expression.map { "\($0) = \(execution.result)" } ?? "\(execution.left) \(execution.operation) \(execution.right) = \(execution.result)")
+                                                    .font(.system(size: settings.textSize * 0.8, design: .monospaced))
+                                            }
+                                        }
+                                        .foregroundStyle(.secondary)
+                                    }
                                     MarkdownMessageView(
                                         content: message.content,
                                         textSize: settings.textSize

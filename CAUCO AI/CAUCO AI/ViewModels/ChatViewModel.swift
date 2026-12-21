@@ -16,6 +16,7 @@ final class ChatViewModel {
     var isGenerating = false
     var errorMessage: String?
     var pendingAttachments: [ChatAttachment] = []
+    private(set) var toolActivityText: String?
     private(set) var contextUsageText: String?
     private(set) var conversations: [ConversationSummary] = []
     private let repository: ConversationRepository
@@ -40,7 +41,7 @@ final class ChatViewModel {
             refreshConversationList()
             UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.selectedConversationKey)
             messages = try repository.fetchMessages(conversationID: conversation.id).map {
-                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user", attachments: Self.decodeAttachments($0.attachmentData))
+                Self.message(from: $0)
             }
             if let transcript = try repository.fetchTranscript(conversationID: conversation.id) {
                 try sessionManager.restoreSession(for: conversation.id, transcriptData: transcript)
@@ -51,6 +52,7 @@ final class ChatViewModel {
             conversationID = UUID()
             errorMessage = error.localizedDescription
         }
+        sessionManager.setToolActivityHandler { [weak self] _ in self?.toolActivityText = "Calculator activity" }
     }
 
     private static let selectedConversationKey = "CAUCO AI.selectedConversationID"
@@ -88,7 +90,7 @@ final class ChatViewModel {
             try sessionManager.releaseSession(for: conversationID)
             conversationID = conversation.id
             messages = try repository.fetchMessages(conversationID: id).map {
-                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user", attachments: Self.decodeAttachments($0.attachmentData))
+                Self.message(from: $0)
             }
             prompt = ""; errorMessage = nil
             UserDefaults.standard.set(id.uuidString, forKey: Self.selectedConversationKey)
@@ -114,7 +116,7 @@ final class ChatViewModel {
                 try sessionManager.createSession(for: replacement.id)
                 conversationID = replacement.id
                 messages = try repository.fetchMessages(conversationID: replacement.id).map {
-                    ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user", attachments: Self.decodeAttachments($0.attachmentData))
+                    Self.message(from: $0)
                 }
                 UserDefaults.standard.set(replacement.id.uuidString, forKey: Self.selectedConversationKey)
             } else { try repository.deleteConversation(id: id) }
@@ -132,6 +134,14 @@ final class ChatViewModel {
     private static func decodeAttachments(_ data: Data?) -> [ChatAttachment] {
         guard let data else { return [] }
         return (try? JSONDecoder().decode([ChatAttachment].self, from: data)) ?? []
+    }
+
+    private static func message(from stored: ConversationMessage) -> ChatMessage {
+        struct Metadata: Codable { let attachments: [ChatAttachment]; let toolExecutions: [ToolExecution] }
+        if let data = stored.attachmentData, let metadata = try? JSONDecoder().decode(Metadata.self, from: data) {
+            return ChatMessage(id: stored.id, content: stored.content, isUser: stored.role == "user", attachments: metadata.attachments, toolExecutions: metadata.toolExecutions)
+        }
+        return ChatMessage(id: stored.id, content: stored.content, isUser: stored.role == "user", attachments: decodeAttachments(stored.attachmentData))
     }
 
     func addAttachments(from urls: [URL]) {
@@ -204,6 +214,12 @@ final class ChatViewModel {
             )
         )
 
+        toolActivityText = nil
+        sessionManager.setToolActivityHandler { [weak self] activity in
+            guard let self, let index = self.messages.firstIndex(where: { $0.id == responseID }) else { return }
+            self.messages[index].toolExecutions.append(activity)
+            self.toolActivityText = "Calculator activity"
+        }
         generationTask = Task { @MainActor in
             defer { isGenerating = false }
 
@@ -225,12 +241,17 @@ final class ChatViewModel {
                                                  transcriptData: transcript)
                 refreshConversationList()
             } catch {
-                errorMessage = error.localizedDescription
+                errorMessage = Self.userFacingError(error)
                 try? repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                   transcriptData: nil)
                 refreshConversationList()
             }
         }
+    }
+
+    private static func userFacingError(_ error: Error) -> String {
+        let text = error.localizedDescription
+        return text.contains("ToolCallError") ? "The calculator could not complete that operation." : text
     }
 
     func cancelGeneration() {

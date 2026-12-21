@@ -44,6 +44,7 @@ final class FoundationModelSessionManager {
     private var sessions: [UUID: LanguageModelSession] = [:]
     private var activeGenerations: Set<UUID> = []
     private var reducedSessions: Set<UUID> = []
+    private var toolActivityHandler: (@MainActor (ToolExecution) -> Void)?
 
     init(model: SystemLanguageModel = .default, settings: AppSettings = AppSettings()) { self.model = model; self.settings = settings }
 
@@ -52,13 +53,20 @@ final class FoundationModelSessionManager {
     var contextSize: Int { model.contextSize }
     func wasContextReduced(for conversationID: UUID) -> Bool { reducedSessions.contains(conversationID) }
     func hasSession(for conversationID: UUID) -> Bool { sessions[conversationID] != nil }
+    func setToolActivityHandler(_ handler: @escaping @MainActor (ToolExecution) -> Void) { toolActivityHandler = handler }
+
+    private func registeredTools() -> [any Tool] {
+        NativeToolRegistry.tools { [weak self] expression, result in
+            Task { @MainActor in self?.toolActivityHandler?(ToolExecution(tool: "calculator", expression: expression, result: result)) }
+        }
+    }
 
     func createSession(for conversationID: UUID) throws {
         guard sessions[conversationID] == nil else {
             throw FoundationModelSessionManagerError.sessionAlreadyExists(conversationID)
         }
         let instructions = [Self.systemInstructions, settings.languageInstruction, settings.customInstructions].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        sessions[conversationID] = LanguageModelSession(model: model, instructions: instructions)
+        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(), instructions: instructions)
     }
 
     func restoreSession(for conversationID: UUID, transcriptData: Data) throws {
@@ -71,7 +79,7 @@ final class FoundationModelSessionManager {
         } catch {
             throw FoundationModelSessionManagerError.transcriptDecodingFailed(String(describing: error))
         }
-        sessions[conversationID] = LanguageModelSession(model: model, transcript: transcript)
+        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(), transcript: transcript)
     }
 
     func exportTranscript(for conversationID: UUID) throws -> Data {
@@ -120,20 +128,27 @@ final class FoundationModelSessionManager {
         guard try await model.tokenCount(for: entries) > available else { return }
         guard entries.count > 1 else { throw FoundationModelSessionManagerError.promptExceedsContextLimit(promptTokens, available) }
 
-        // Keep the first entry (system instructions) and the newest complete entries.
-        var kept: [Transcript.Entry] = []
-        var cursor = entries.count
-        while cursor > 1 {
-            // A normal turn is represented by a prompt/response pair. Add
-            // pairs from newest to oldest so boundaries remain intact.
-            let start = max(1, cursor - 2)
-            let pair = Array(entries[start..<cursor])
-            let candidate = [entries[0]] + pair + kept
-            if try await model.tokenCount(for: candidate) > available { break }
-            kept = pair + kept
-            cursor = start
+        // Keep the first entry (system instructions) and newest complete turns.
+        // A turn may contain prompt, tool-call, tool-output, and response entries;
+        // never retain only part of that group.
+        var turns: [[Transcript.Entry]] = []
+        var currentTurn: [Transcript.Entry] = []
+        for entry in entries.dropFirst() {
+            if case .prompt = entry, !currentTurn.isEmpty {
+                turns.append(currentTurn)
+                currentTurn = []
+            }
+            currentTurn.append(entry)
         }
-        let reduced = [entries[0]] + kept
+        if !currentTurn.isEmpty { turns.append(currentTurn) }
+
+        var kept: [[Transcript.Entry]] = []
+        for turn in turns.reversed() {
+            let candidate = [entries[0]] + turn + kept.flatMap { $0 }
+            if try await model.tokenCount(for: candidate) > available { break }
+            kept.insert(turn, at: 0)
+        }
+        let reduced = [entries[0]] + kept.flatMap { $0 }
         guard try await model.tokenCount(for: reduced) <= available else {
             throw FoundationModelSessionManagerError.promptExceedsContextLimit(promptTokens, available)
         }

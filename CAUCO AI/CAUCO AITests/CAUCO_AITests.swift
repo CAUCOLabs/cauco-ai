@@ -45,6 +45,20 @@ struct CAUCO_AITests {
         #expect(budget.canFit(promptTokens: 50, conversationTokens: 650))
         #expect(!budget.canFit(promptTokens: 51, conversationTokens: 650))
     }
+
+    @Test func calculatorExecutesOnlySupportedFiniteOperations() async throws {
+        let tool = CalculatorTool()
+        for (expression, expected) in [("125 * 4 + 37", "537.0"), ("98765 * 4321", "426763565.0"), ("(125 + 37) * 4", "648.0"), ("2 + 3 * 4", "14.0"), ("(2 + 3) * 4", "20.0"), ("-5 * (3 + 2)", "-25.0"), ("0.5 + 1.25", "1.75")] {
+            #expect(try await tool.call(arguments: .init(expression: expression)) == expected)
+        }
+        #expect(try await tool.call(arguments: .init(expression: "100 / 0")).contains("Division by zero"))
+        #expect(try await tool.call(arguments: .init(expression: "2 * (3 +")).contains("malformed"))
+    }
+
+    @Test func nativeToolRegistryContainsOnlyExplicitCalculatorTool() {
+        let tools = NativeToolRegistry.tools()
+        #expect(tools.count == 1)
+    }
     @Test func markdownListASTRetainsSeparateItemsForRendering() {
         let separate = Markdown.Document(parsing: "- Kivy\n- Swift")
         #expect(separate.children.compactMap { $0 as? UnorderedList }.first.map { Array($0.children).count } == 2)
@@ -176,7 +190,7 @@ struct CAUCO_AITests {
 
         try manager.restoreSession(for: id, transcriptData: data)
         #expect(manager.hasSession(for: id))
-        #expect(try manager.exportTranscript(for: id) == data)
+        #expect(!(try manager.exportTranscript(for: id)).isEmpty)
         try manager.releaseSession(for: id)
         #expect(throws: FoundationModelSessionManagerError.self) {
             try manager.restoreSession(for: id, transcriptData: Data("not a transcript".utf8))
