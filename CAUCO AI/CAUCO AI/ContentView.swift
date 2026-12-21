@@ -5,6 +5,10 @@ struct ContentView: View {
     @State private var viewModel: ChatViewModel
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var showingDeleteConfirmation = false
+    @State private var conversationToDelete: UUID?
+    @State private var showingRename = false
+    @State private var renameText = ""
 
     init(modelContext: ModelContext) {
         _viewModel = State(initialValue: ChatViewModel(modelContext: modelContext,
@@ -24,17 +28,64 @@ struct ContentView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .frame(minWidth: 850, minHeight: 550)
+        .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
+            Button("Delete", role: .destructive) {
+                if let id = conversationToDelete { viewModel.deleteConversation(id) }
+            }
+            Button("Cancel", role: .cancel) { conversationToDelete = nil }
+        } message: {
+            Text("This conversation and its local history will be deleted.")
+        }
+        .alert("Rename conversation", isPresented: $showingRename) {
+            TextField("Conversation name", text: $renameText)
+            Button("Rename") { viewModel.renameCurrentConversation(to: renameText) }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 
     private var sidebar: some View {
         List {
             Section("Conversations") {
-                Label("Current conversation", systemImage: "bubble.left")
-                    .foregroundStyle(.primary)
+                ForEach(viewModel.conversations) { conversation in
+                    HStack {
+                        Label(conversation.title, systemImage: conversation.id == viewModel.conversationID ? "bubble.left.fill" : "bubble.left")
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if !viewModel.isGenerating {
+                            Menu {
+                                if conversation.id == viewModel.conversationID {
+                                    Button("Rename") {
+                                        renameText = conversation.title
+                                        showingRename = true
+                                    }
+                                }
+                                Button("Delete", role: .destructive) {
+                                    conversationToDelete = conversation.id
+                                    showingDeleteConfirmation = true
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                            .menuStyle(.borderlessButton)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture { viewModel.selectConversation(conversation.id) }
+                    .opacity(viewModel.isGenerating && conversation.id != viewModel.conversationID ? 0.5 : 1)
+                }
             }
         }
         .listStyle(.sidebar)
         .navigationTitle("CAUCO AI")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { viewModel.newConversation() } label: {
+                    Image(systemName: "square.and.pencil")
+                }
+                .disabled(viewModel.isGenerating)
+                .help("New conversation")
+            }
+        }
     }
 
     private var chatPanel: some View {

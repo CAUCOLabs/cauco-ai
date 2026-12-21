@@ -5,10 +5,17 @@ import SwiftData
 @MainActor
 @Observable
 final class ChatViewModel {
+    struct ConversationSummary: Identifiable, Equatable {
+        let id: UUID
+        let title: String
+        let modifiedAt: Date
+    }
+
     var prompt = ""
     var messages: [ChatMessage] = []
     var isGenerating = false
     var errorMessage: String?
+    private(set) var conversations: [ConversationSummary] = []
     private let repository: ConversationRepository
     private let sessionManager: FoundationModelSessionManager
     private var generationTask: Task<Void, Never>?
@@ -19,8 +26,17 @@ final class ChatViewModel {
         repository = ConversationRepository(modelContext: modelContext)
         self.sessionManager = sessionManager
         do {
-            let conversation = try repository.fetchConversations().first ?? repository.createConversation()
+            let stored = try repository.fetchConversations()
+            let selectedID = UserDefaults.standard.string(forKey: Self.selectedConversationKey).flatMap(UUID.init)
+            let conversation: Conversation
+            if let selected = stored.first(where: { $0.id == selectedID }) ?? stored.first {
+                conversation = selected
+            } else {
+                conversation = try repository.createConversation()
+            }
             conversationID = conversation.id
+            refreshConversationList()
+            UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.selectedConversationKey)
             messages = try repository.fetchMessages(conversationID: conversation.id).map {
                 ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
             }
@@ -33,6 +49,93 @@ final class ChatViewModel {
             conversationID = UUID()
             errorMessage = error.localizedDescription
         }
+    }
+
+    private static let selectedConversationKey = "CAUCO AI.selectedConversationID"
+
+    func refreshConversationList() {
+        do {
+            conversations = try repository.fetchConversations().map {
+                ConversationSummary(id: $0.id, title: $0.title, modifiedAt: $0.modifiedAt)
+            }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func newConversation() {
+        guard !isGenerating else { return }
+        do {
+            try persistCurrentSession()
+            let conversation = try repository.createConversation()
+            try sessionManager.createSession(for: conversation.id)
+            try sessionManager.releaseSession(for: conversationID)
+            conversationID = conversation.id
+            messages = []; prompt = ""; errorMessage = nil
+            UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.selectedConversationKey)
+            refreshConversationList()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func selectConversation(_ id: UUID) {
+        guard id != conversationID, !isGenerating else { return }
+        do {
+            try persistCurrentSession()
+            let conversation = try requireConversation(id: id)
+            if let transcript = try repository.fetchTranscript(conversationID: id) {
+                try sessionManager.restoreSession(for: id, transcriptData: transcript)
+            } else { try sessionManager.createSession(for: id) }
+            try sessionManager.releaseSession(for: conversationID)
+            conversationID = conversation.id
+            messages = try repository.fetchMessages(conversationID: id).map {
+                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
+            }
+            prompt = ""; errorMessage = nil
+            UserDefaults.standard.set(id.uuidString, forKey: Self.selectedConversationKey)
+            refreshConversationList()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    func renameCurrentConversation(to title: String) {
+        guard !isGenerating else { return }
+        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        do { try repository.renameConversation(id: conversationID, title: value); refreshConversationList() }
+        catch { errorMessage = error.localizedDescription }
+    }
+
+    func deleteConversation(_ id: UUID) {
+        guard !isGenerating else { return }
+        do {
+            if id == conversationID {
+                try persistAndReleaseCurrentSession()
+                try repository.deleteConversation(id: id)
+                let replacement = try repository.fetchConversations().first ?? repository.createConversation()
+                try sessionManager.createSession(for: replacement.id)
+                conversationID = replacement.id
+                messages = try repository.fetchMessages(conversationID: replacement.id).map {
+                    ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
+                }
+                UserDefaults.standard.set(replacement.id.uuidString, forKey: Self.selectedConversationKey)
+            } else { try repository.deleteConversation(id: id) }
+            refreshConversationList()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    private func requireConversation(id: UUID) throws -> Conversation {
+        guard let value = try repository.fetchConversation(id: id) else {
+            throw ConversationRepositoryError.conversationNotFound(id)
+        }
+        return value
+    }
+
+    private func persistAndReleaseCurrentSession() throws {
+        try persistCurrentSession()
+        try sessionManager.releaseSession(for: conversationID)
+    }
+
+    private func persistCurrentSession() throws {
+        let transcript = try sessionManager.exportTranscript(for: conversationID)
+        try repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
+                                         transcriptData: transcript)
     }
 
     var isModelAvailable: Bool {
@@ -58,6 +161,13 @@ final class ChatViewModel {
             ChatMessage(content: input, isUser: true)
         )
 
+        if messages.filter(\.isUser).count == 1 {
+            let title = String(input.prefix(48))
+            do { try repository.renameConversation(id: conversationID, title: title) }
+            catch { errorMessage = error.localizedDescription }
+            refreshConversationList()
+        }
+
         let responseID = UUID()
 
         messages.append(
@@ -82,10 +192,12 @@ final class ChatViewModel {
                 let transcript = try sessionManager.exportTranscript(for: conversationID)
                 try repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                  transcriptData: transcript)
+                refreshConversationList()
             } catch {
                 errorMessage = error.localizedDescription
                 try? repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                   transcriptData: nil)
+                refreshConversationList()
             }
         }
     }
