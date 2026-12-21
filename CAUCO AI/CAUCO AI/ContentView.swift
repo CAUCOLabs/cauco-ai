@@ -1,9 +1,15 @@
 import SwiftUI
+import SwiftData
 
 struct ContentView: View {
-    @State private var viewModel = ChatViewModel()
+    @State private var viewModel: ChatViewModel
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+
+    init(modelContext: ModelContext) {
+        _viewModel = State(initialValue: ChatViewModel(modelContext: modelContext,
+                                                       sessionManager: FoundationModelSessionManager()))
+    }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -176,5 +182,6 @@ struct ContentView: View {
 }
 
 #Preview {
-    ContentView()
+    let container = try! ConversationPersistence.makeContainer()
+    ContentView(modelContext: container.mainContext)
 }

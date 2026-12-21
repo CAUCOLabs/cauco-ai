@@ -60,4 +60,59 @@ struct CAUCO_AITests {
         #expect(try r.fetchMessages(conversationID: id).map(\.content) == ["survives"])
         #expect(try r.fetchTranscript(conversationID: id) == Data("transcript".utf8))
     }
+
+    @Test @MainActor func completedTurnReplacesSnapshotAndPersistsTranscriptTogether() throws {
+        let c = try container(); let r = ConversationRepository(modelContext: c.mainContext)
+        let conversation = try r.createConversation()
+        let messages = [
+            ChatMessage(id: UUID(), content: "hello", isUser: true),
+            ChatMessage(id: UUID(), content: "hi", isUser: false)
+        ]
+        try r.saveCompletedTurn(conversationID: conversation.id, messages: messages,
+                                transcriptData: Data("turn".utf8))
+        #expect(try r.fetchMessages(conversationID: conversation.id).map(\.content) == ["hello", "hi"])
+        #expect(try r.fetchTranscript(conversationID: conversation.id) == Data("turn".utf8))
+        let replacement = [ChatMessage(id: UUID(), content: "replacement", isUser: true)]
+        try r.saveCompletedTurn(conversationID: conversation.id, messages: replacement,
+                                transcriptData: Data("replacement-turn".utf8))
+        #expect(try r.fetchMessages(conversationID: conversation.id).map(\.content) == ["replacement"])
+    }
+
+    @Test @MainActor func foundationModelSessionsAreIndependentAndReleasable() throws {
+        let manager = FoundationModelSessionManager()
+        let firstID = UUID(); let secondID = UUID()
+        try manager.createSession(for: firstID)
+        try manager.createSession(for: secondID)
+
+        #expect(manager.hasSession(for: firstID))
+        #expect(manager.hasSession(for: secondID))
+        #expect(manager.retainedSessionCount == 2)
+        #expect(throws: FoundationModelSessionManagerError.sessionAlreadyExists(firstID)) {
+            try manager.createSession(for: firstID)
+        }
+
+        try manager.releaseSession(for: firstID)
+        #expect(manager.hasSession(for: firstID) == false)
+        #expect(manager.hasSession(for: secondID))
+        #expect(throws: FoundationModelSessionManagerError.sessionNotFound(firstID)) {
+            try manager.releaseSession(for: firstID)
+        }
+    }
+
+    @Test @MainActor func transcriptRoundTripAndInvalidDataAreExplicit() throws {
+        let manager = FoundationModelSessionManager()
+        let id = UUID()
+        try manager.createSession(for: id)
+        let data = try manager.exportTranscript(for: id)
+        try manager.releaseSession(for: id)
+
+        try manager.restoreSession(for: id, transcriptData: data)
+        #expect(manager.hasSession(for: id))
+        #expect(try manager.exportTranscript(for: id) == data)
+        try manager.releaseSession(for: id)
+        #expect(throws: FoundationModelSessionManagerError.self) {
+            try manager.restoreSession(for: id, transcriptData: Data("not a transcript".utf8))
+        }
+        #expect(manager.hasSession(for: id) == false)
+    }
 }

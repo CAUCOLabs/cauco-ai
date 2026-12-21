@@ -6,12 +6,20 @@
 //
 
 import SwiftUI
+import SwiftData
 
 @main
 struct CAUCO_AIApp: App {
+    private let container: ModelContainer
+
+    init() {
+        do { container = try ConversationPersistence.makeContainer() }
+        catch { fatalError("Unable to create conversation store: \(error)") }
+    }
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(modelContext: container.mainContext)
         }
     }
 }

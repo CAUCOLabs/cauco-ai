@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftData
 
 @MainActor
 @Observable
@@ -8,10 +9,34 @@ final class ChatViewModel {
     var messages: [ChatMessage] = []
     var isGenerating = false
     var errorMessage: String?
-    private let modelService = FoundationModelService()
+    private let repository: ConversationRepository
+    private let sessionManager: FoundationModelSessionManager
+    private var generationTask: Task<Void, Never>?
+    private(set) var conversationID: UUID
+
+    init(modelContext: ModelContext,
+         sessionManager: FoundationModelSessionManager) {
+        repository = ConversationRepository(modelContext: modelContext)
+        self.sessionManager = sessionManager
+        do {
+            let conversation = try repository.fetchConversations().first ?? repository.createConversation()
+            conversationID = conversation.id
+            messages = try repository.fetchMessages(conversationID: conversation.id).map {
+                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
+            }
+            if let transcript = try repository.fetchTranscript(conversationID: conversation.id) {
+                try sessionManager.restoreSession(for: conversation.id, transcriptData: transcript)
+            } else {
+                try sessionManager.createSession(for: conversation.id)
+            }
+        } catch {
+            conversationID = UUID()
+            errorMessage = error.localizedDescription
+        }
+    }
 
     var isModelAvailable: Bool {
-        modelService.isAvailable
+        sessionManager.isModelAvailable
     }
 
     func sendMessage() {
@@ -21,7 +46,7 @@ final class ChatViewModel {
 
         guard !input.isEmpty,
               !isGenerating,
-              modelService.isAvailable else {
+              sessionManager.isModelAvailable else {
             return
         }
 
@@ -43,20 +68,32 @@ final class ChatViewModel {
             )
         )
 
-        Task { @MainActor in
+        generationTask = Task { @MainActor in
             defer { isGenerating = false }
 
             do {
-                try await modelService.streamResponse(to: input) { partial in
-                    if let index = messages.firstIndex(
+                try await sessionManager.streamResponse(for: conversationID, prompt: input) { partial in
+                    if let index = self.messages.firstIndex(
                         where: { $0.id == responseID }
                     ) {
-                        messages[index].content = partial
+                        self.messages[index].content = partial
                     }
                 }
+                let transcript = try sessionManager.exportTranscript(for: conversationID)
+                try repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
+                                                 transcriptData: transcript)
             } catch {
                 errorMessage = error.localizedDescription
+                try? repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
+                                                  transcriptData: nil)
             }
         }
     }
+
+    func cancelGeneration() {
+        generationTask?.cancel()
+        generationTask = nil
+        isGenerating = false
+    }
+
 }

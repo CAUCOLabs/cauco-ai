@@ -57,6 +57,18 @@ final class ConversationRepository {
         let value = try requireConversation(id: conversationID); value.transcriptData = data; value.modifiedAt = .now; try save()
     }
 
+    func saveCompletedTurn(conversationID: UUID, messages: [ChatMessage], transcriptData: Data?) throws {
+        let conversation = try requireConversation(id: conversationID)
+        try fetchMessages(conversationID: conversationID).forEach(modelContext.delete)
+        for (index, message) in messages.enumerated() {
+            modelContext.insert(ConversationMessage(id: message.id, conversation: conversation,
+                role: message.isUser ? "user" : "assistant", content: message.content, sortOrder: index))
+        }
+        conversation.transcriptData = transcriptData
+        conversation.modifiedAt = .now
+        try save()
+    }
+
     func fetchTranscript(conversationID: UUID) throws -> Data? { try requireConversation(id: conversationID).transcriptData }
     func save() throws {
         do {
