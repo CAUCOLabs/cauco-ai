@@ -5,6 +5,21 @@ import Markdown
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func settingsPersistValidateAndRestoreDefaults() {
+        let suite = "CAUCO-AI-settings-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.responseLanguage == .automatic)
+        #expect(settings.generationReservation == 512)
+        settings.responseLanguage = .spanish
+        settings.generationReservation = 99999
+        #expect(AppSettings(defaults: defaults).responseLanguage == .spanish)
+        #expect(AppSettings(defaults: defaults).generationReservation == 4096)
+        settings.restoreDefaults()
+        #expect(settings.responseLanguage == .automatic)
+        #expect(settings.languageInstruction.isEmpty)
+    }
     @Test func localTextAttachmentExtractionPreservesSource() throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("swift")
         defer { try? FileManager.default.removeItem(at: url) }

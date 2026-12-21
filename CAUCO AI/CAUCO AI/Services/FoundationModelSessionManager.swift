@@ -40,11 +40,12 @@ final class FoundationModelSessionManager {
     """
 
     private let model: SystemLanguageModel
+    private let settings: AppSettings
     private var sessions: [UUID: LanguageModelSession] = [:]
     private var activeGenerations: Set<UUID> = []
     private var reducedSessions: Set<UUID> = []
 
-    init(model: SystemLanguageModel = .default) { self.model = model }
+    init(model: SystemLanguageModel = .default, settings: AppSettings = AppSettings()) { self.model = model; self.settings = settings }
 
     var retainedSessionCount: Int { sessions.count }
     var isModelAvailable: Bool { model.isAvailable }
@@ -56,7 +57,8 @@ final class FoundationModelSessionManager {
         guard sessions[conversationID] == nil else {
             throw FoundationModelSessionManagerError.sessionAlreadyExists(conversationID)
         }
-        sessions[conversationID] = LanguageModelSession(model: model, instructions: Self.systemInstructions)
+        let instructions = [Self.systemInstructions, settings.languageInstruction, settings.customInstructions].filter { !$0.isEmpty }.joined(separator: "\n\n")
+        sessions[conversationID] = LanguageModelSession(model: model, instructions: instructions)
     }
 
     func restoreSession(for conversationID: UUID, transcriptData: Data) throws {
@@ -100,7 +102,8 @@ final class FoundationModelSessionManager {
             throw FoundationModelSessionManagerError.sessionBusy(conversationID)
         }
         defer { activeGenerations.remove(conversationID) }
-        for try await partial in session.streamResponse(to: prompt) { onPartial(partial.content) }
+        let options = GenerationOptions(temperature: settings.temperature, maximumResponseTokens: nil)
+        for try await partial in session.streamResponse(to: prompt, options: options) { onPartial(partial.content) }
     }
 
     func contextUsage(for conversationID: UUID) async throws -> (used: Int, limit: Int) {

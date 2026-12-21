@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @State private var viewModel: ChatViewModel
+    let settings: AppSettings
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showingDeleteConfirmation = false
@@ -12,9 +13,10 @@ struct ContentView: View {
     @State private var renameText = ""
     @State private var showingFileImporter = false
 
-    init(modelContext: ModelContext) {
+    init(modelContext: ModelContext, settings: AppSettings) {
+        self.settings = settings
         _viewModel = State(initialValue: ChatViewModel(modelContext: modelContext,
-                                                       sessionManager: FoundationModelSessionManager()))
+                                                       sessionManager: FoundationModelSessionManager(settings: settings)))
     }
 
     var body: some View {
@@ -29,6 +31,7 @@ struct ContentView: View {
             chatPanel
         }
         .navigationSplitViewStyle(.balanced)
+        .preferredColorScheme(settings.appearance == .system ? nil : settings.appearance == .dark ? .dark : .light)
         .frame(minWidth: 850, minHeight: 550)
         .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) {
@@ -154,13 +157,14 @@ struct ContentView: View {
                         ForEach(viewModel.messages) { message in
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(message.isUser ? "You" : "CAUCO AI")
-                                    .font(.caption.bold())
+                                    .font(.system(size: settings.textSize * 0.8, weight: .bold))
                                     .foregroundStyle(.secondary)
 
                                 if message.isUser {
                                     VStack(alignment: .leading, spacing: 6) {
                                         if !message.attachments.isEmpty { attachmentLabels(message.attachments) }
-                                        Text(message.content)
+                                    Text(message.content)
+                                        .font(.system(size: settings.textSize))
                                     }
                                         .textSelection(.enabled)
                                         .frame(
@@ -169,7 +173,8 @@ struct ContentView: View {
                                         )
                                 } else {
                                     MarkdownMessageView(
-                                        content: message.content
+                                        content: message.content,
+                                        textSize: settings.textSize
                                     )
                                 }
                             }
@@ -283,5 +288,5 @@ struct ContentView: View {
 
 #Preview {
     let container = try! ConversationPersistence.makeContainer()
-    ContentView(modelContext: container.mainContext)
+    ContentView(modelContext: container.mainContext, settings: AppSettings())
 }

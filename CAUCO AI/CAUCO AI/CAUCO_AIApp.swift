@@ -7,10 +7,12 @@
 
 import SwiftUI
 import SwiftData
+import FoundationModels
 
 @main
 struct CAUCO_AIApp: App {
     private let container: ModelContainer
+    @State private var settings = AppSettings()
 
     init() {
         do { container = try ConversationPersistence.makeContainer() }
@@ -19,7 +21,8 @@ struct CAUCO_AIApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(modelContext: container.mainContext)
+            ContentView(modelContext: container.mainContext, settings: settings)
         }
+        Settings { SettingsView(settings: settings, model: .default) }
     }
 }

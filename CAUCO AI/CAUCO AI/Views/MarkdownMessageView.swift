@@ -5,6 +5,7 @@ import HighlightSwift
 
 struct MarkdownMessageView: View {
     let content: String
+    var textSize: Double = 15
 
     private var document: Markdown.Document {
         Markdown.Document(parsing: MarkdownNormalizer.normalize(content))
@@ -32,7 +33,8 @@ struct MarkdownMessageView: View {
                 if let block = node as? CodeBlock {
                     CodeBlockView(
                         language: block.language ?? "Plain text",
-                        code: block.code
+                        code: block.code,
+                        textSize: textSize
                     )
                 } else if let heading = node as? Markdown.Heading {
                     Text(formattedText(heading.plainText))
@@ -45,11 +47,11 @@ struct MarkdownMessageView: View {
                         )
                         .padding(.top, 6)
                 } else if let table = node as? Markdown.Table {
-                    MarkdownTableView(table: table)
+                    MarkdownTableView(table: table, textSize: textSize)
                 } else if let list = node as? Markdown.UnorderedList {
-                    MarkdownListView(items: Array(list.children).compactMap { $0 as? Markdown.ListItem }, ordered: false, startIndex: 1)
+                    MarkdownListView(items: Array(list.children).compactMap { $0 as? Markdown.ListItem }, ordered: false, startIndex: 1, textSize: textSize)
                 } else if let list = node as? Markdown.OrderedList {
-                    MarkdownListView(items: Array(list.children).compactMap { $0 as? Markdown.ListItem }, ordered: true, startIndex: list.startIndex)
+                    MarkdownListView(items: Array(list.children).compactMap { $0 as? Markdown.ListItem }, ordered: true, startIndex: list.startIndex, textSize: textSize)
                 } else {
                     Text(formattedText(node.format()))
                         .textSelection(.enabled)
@@ -66,17 +68,17 @@ struct MarkdownMessageView: View {
     private func headingFont(_ level: Int) -> Font {
         switch level {
         case 1:
-            return .system(size: 26)
+            return .system(size: textSize * 1.75)
         case 2:
-            return .system(size: 22)
+            return .system(size: textSize * 1.5)
         case 3:
-            return .system(size: 19)
+            return .system(size: textSize * 1.3)
         case 4:
-            return .system(size: 17)
+            return .system(size: textSize * 1.15)
         case 5:
-            return .system(size: 15)
+            return .system(size: textSize)
         default:
-            return .system(size: 13)
+            return .system(size: textSize * 0.9)
         }
     }
 
@@ -97,6 +99,7 @@ private struct MarkdownListView: View {
     let ordered: Bool
     let startIndex: UInt
     var depth = 0
+    let textSize: Double
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -108,11 +111,12 @@ private struct MarkdownListView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(Array(item.children.enumerated()), id: \.offset) { _, child in
                             if let nested = child as? Markdown.UnorderedList {
-                                MarkdownListView(items: Array(nested.children).compactMap { $0 as? Markdown.ListItem }, ordered: false, startIndex: 1, depth: depth + 1)
+                                MarkdownListView(items: Array(nested.children).compactMap { $0 as? Markdown.ListItem }, ordered: false, startIndex: 1, depth: depth + 1, textSize: textSize)
                             } else if let nested = child as? Markdown.OrderedList {
-                                MarkdownListView(items: Array(nested.children).compactMap { $0 as? Markdown.ListItem }, ordered: true, startIndex: nested.startIndex, depth: depth + 1)
+                                MarkdownListView(items: Array(nested.children).compactMap { $0 as? Markdown.ListItem }, ordered: true, startIndex: nested.startIndex, depth: depth + 1, textSize: textSize)
                             } else {
                                 Text(markdownAttributed(child.format()))
+                                    .font(.system(size: textSize))
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -131,6 +135,7 @@ private func markdownAttributed(_ text: String) -> AttributedString {
 
 private struct MarkdownTableView: View {
     let table: Markdown.Table
+    let textSize: Double
 
     private var header: [Markdown.Table.Cell] { Array(table.head.cells) }
     private var rows: [[Markdown.Table.Cell]] { table.body.rows.map { Array($0.cells) } }
@@ -157,7 +162,7 @@ private struct MarkdownTableView: View {
         HStack(alignment: .top, spacing: 0) {
             ForEach(Array(cells.enumerated()), id: \.offset) { index, cell in
                 Text(inline(cell.plainText))
-                    .font(isHeader ? .body.bold() : .body)
+                    .font(.system(size: textSize, weight: isHeader ? .bold : .regular))
                     .multilineTextAlignment(alignment(for: index))
                     .frame(minWidth: 110, idealWidth: 150, maxWidth: 280, alignment: alignment(for: index) == .leading ? .leading : .center)
                     .fixedSize(horizontal: false, vertical: true)
@@ -188,6 +193,7 @@ private struct MarkdownTableView: View {
 private struct CodeBlockView: View {
     let language: String
     let code: String
+    let textSize: Double
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var highlight = Highlight()
@@ -245,7 +251,7 @@ private struct CodeBlockView: View {
 
             ScrollView(.horizontal) {
                 Text(displayedCode)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.system(size: max(11, textSize * 0.87), design: .monospaced))
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(14)
