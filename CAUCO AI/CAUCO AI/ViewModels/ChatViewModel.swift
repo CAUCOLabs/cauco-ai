@@ -15,6 +15,7 @@ final class ChatViewModel {
     var messages: [ChatMessage] = []
     var isGenerating = false
     var errorMessage: String?
+    private(set) var contextUsageText: String?
     private(set) var conversations: [ConversationSummary] = []
     private let repository: ConversationRepository
     private let sessionManager: FoundationModelSessionManager
@@ -189,6 +190,10 @@ final class ChatViewModel {
                         self.messages[index].content = partial
                     }
                 }
+                let usage = try await sessionManager.contextUsage(for: conversationID)
+                contextUsageText = sessionManager.wasContextReduced(for: conversationID)
+                    ? "Older context reduced · \(usage.used)/\(usage.limit) tokens"
+                    : "Context \(usage.used)/\(usage.limit) tokens"
                 let transcript = try sessionManager.exportTranscript(for: conversationID)
                 try repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                  transcriptData: transcript)

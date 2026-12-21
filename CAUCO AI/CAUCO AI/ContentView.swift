@@ -106,6 +106,12 @@ struct ContentView: View {
                 Text(viewModel.isModelAvailable ? "Local model ready" : "Unavailable")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+
+                if let contextUsageText = viewModel.contextUsageText {
+                    Text(contextUsageText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding()
 

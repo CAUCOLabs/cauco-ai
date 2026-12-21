@@ -7,6 +7,7 @@ enum FoundationModelSessionManagerError: Error, LocalizedError, Equatable {
     case sessionBusy(UUID)
     case transcriptEncodingFailed(String)
     case transcriptDecodingFailed(String)
+    case promptExceedsContextLimit(Int, Int)
 
     var errorDescription: String? {
         switch self {
@@ -15,6 +16,7 @@ enum FoundationModelSessionManagerError: Error, LocalizedError, Equatable {
         case .sessionBusy(let id): "The session for \(id.uuidString) is already generating."
         case .transcriptEncodingFailed(let detail): "Transcript encoding failed: \(detail)"
         case .transcriptDecodingFailed(let detail): "Transcript decoding failed: \(detail)"
+        case .promptExceedsContextLimit(let tokens, let limit): "This prompt needs \(tokens) tokens, but only \(limit) are available."
         }
     }
 }
@@ -40,11 +42,14 @@ final class FoundationModelSessionManager {
     private let model: SystemLanguageModel
     private var sessions: [UUID: LanguageModelSession] = [:]
     private var activeGenerations: Set<UUID> = []
+    private var reducedSessions: Set<UUID> = []
 
     init(model: SystemLanguageModel = .default) { self.model = model }
 
     var retainedSessionCount: Int { sessions.count }
     var isModelAvailable: Bool { model.isAvailable }
+    var contextSize: Int { model.contextSize }
+    func wasContextReduced(for conversationID: UUID) -> Bool { reducedSessions.contains(conversationID) }
     func hasSession(for conversationID: UUID) -> Bool { sessions[conversationID] != nil }
 
     func createSession(for conversationID: UUID) throws {
@@ -90,11 +95,47 @@ final class FoundationModelSessionManager {
 
     func streamResponse(for conversationID: UUID, prompt: String, onPartial: @escaping (String) -> Void) async throws {
         let session = try requireSession(for: conversationID)
+        try await reduceContextIfNeeded(for: conversationID, prompt: prompt, reservedGenerationTokens: 512)
         guard activeGenerations.insert(conversationID).inserted else {
             throw FoundationModelSessionManagerError.sessionBusy(conversationID)
         }
         defer { activeGenerations.remove(conversationID) }
         for try await partial in session.streamResponse(to: prompt) { onPartial(partial.content) }
+    }
+
+    func contextUsage(for conversationID: UUID) async throws -> (used: Int, limit: Int) {
+        let session = try requireSession(for: conversationID)
+        return (try await model.tokenCount(for: session.transcript.history), contextSize)
+    }
+
+    private func reduceContextIfNeeded(for conversationID: UUID, prompt: String, reservedGenerationTokens: Int) async throws {
+        let session = try requireSession(for: conversationID)
+        let promptTokens = try await model.tokenCount(for: Prompt(prompt))
+        let available = contextSize - reservedGenerationTokens - promptTokens
+        guard available > 0 else { throw FoundationModelSessionManagerError.promptExceedsContextLimit(promptTokens, contextSize - reservedGenerationTokens) }
+        let entries = Array(session.transcript)
+        guard try await model.tokenCount(for: entries) > available else { return }
+        guard entries.count > 1 else { throw FoundationModelSessionManagerError.promptExceedsContextLimit(promptTokens, available) }
+
+        // Keep the first entry (system instructions) and the newest complete entries.
+        var kept: [Transcript.Entry] = []
+        var cursor = entries.count
+        while cursor > 1 {
+            // A normal turn is represented by a prompt/response pair. Add
+            // pairs from newest to oldest so boundaries remain intact.
+            let start = max(1, cursor - 2)
+            let pair = Array(entries[start..<cursor])
+            let candidate = [entries[0]] + pair + kept
+            if try await model.tokenCount(for: candidate) > available { break }
+            kept = pair + kept
+            cursor = start
+        }
+        let reduced = [entries[0]] + kept
+        guard try await model.tokenCount(for: reduced) <= available else {
+            throw FoundationModelSessionManagerError.promptExceedsContextLimit(promptTokens, available)
+        }
+        session.transcript = Transcript(entries: reduced)
+        reducedSessions.insert(conversationID)
     }
 
     private func requireSession(for conversationID: UUID) throws -> LanguageModelSession {

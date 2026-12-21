@@ -5,6 +5,12 @@ import Markdown
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func contextBudgetReservesSystemAndGenerationCapacity() {
+        let budget = ContextBudget(contextSize: 1000, reservedGenerationTokens: 200, systemTokens: 100)
+        #expect(budget.availableConversationTokens == 700)
+        #expect(budget.canFit(promptTokens: 50, conversationTokens: 650))
+        #expect(!budget.canFit(promptTokens: 51, conversationTokens: 650))
+    }
     @Test func markdownListASTRetainsSeparateItemsForRendering() {
         let separate = Markdown.Document(parsing: "- Kivy\n- Swift")
         #expect(separate.children.compactMap { $0 as? UnorderedList }.first.map { Array($0.children).count } == 2)
