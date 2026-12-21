@@ -61,8 +61,9 @@ final class ConversationRepository {
         let conversation = try requireConversation(id: conversationID)
         try fetchMessages(conversationID: conversationID).forEach(modelContext.delete)
         for (index, message) in messages.enumerated() {
+            let attachmentData = try? JSONEncoder().encode(message.attachments)
             modelContext.insert(ConversationMessage(id: message.id, conversation: conversation,
-                role: message.isUser ? "user" : "assistant", content: message.content, sortOrder: index))
+                role: message.isUser ? "user" : "assistant", content: message.content, sortOrder: index, attachmentData: attachmentData))
         }
         conversation.transcriptData = transcriptData
         conversation.modifiedAt = .now

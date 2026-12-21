@@ -27,11 +27,12 @@ final class ConversationMessage {
     var content: String
     var createdAt: Date
     var sortOrder: Int
+    var attachmentData: Data?
     var conversation: Conversation?
 
     init(id: UUID = UUID(), conversation: Conversation? = nil, role: String, content: String,
-         createdAt: Date = .now, sortOrder: Int) {
+         createdAt: Date = .now, sortOrder: Int, attachmentData: Data? = nil) {
         self.id = id; self.conversation = conversation; self.role = role; self.content = content
-        self.createdAt = createdAt; self.sortOrder = sortOrder
+        self.createdAt = createdAt; self.sortOrder = sortOrder; self.attachmentData = attachmentData
     }
 }

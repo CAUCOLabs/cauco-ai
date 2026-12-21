@@ -5,6 +5,25 @@ import Markdown
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func localTextAttachmentExtractionPreservesSource() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("swift")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let source = "struct Example {\n    let value = 1\n}\n"
+        try Data(source.utf8).write(to: url)
+        let attachment = try AttachmentExtractionService().extract(url: url)
+        #expect(attachment.filename == url.lastPathComponent)
+        #expect(attachment.content == source)
+    }
+
+    @Test @MainActor func attachmentMetadataPersistsWithMessageAndIsolated() throws {
+        let c = try container(); let r = ConversationRepository(modelContext: c.mainContext)
+        let first = try r.createConversation(); let second = try r.createConversation()
+        let attachment = ChatAttachment(id: UUID(), filename: "notes.md", contentType: "public.markdown", content: "# Notes")
+        try r.saveCompletedTurn(conversationID: first.id, messages: [ChatMessage(content: "see file", isUser: true, attachments: [attachment])], transcriptData: nil)
+        let stored = try r.fetchMessages(conversationID: first.id).first
+        #expect(stored?.attachmentData.flatMap { try? JSONDecoder().decode([ChatAttachment].self, from: $0) } == [attachment])
+        #expect(try r.fetchMessages(conversationID: second.id).isEmpty)
+    }
     @Test func contextBudgetReservesSystemAndGenerationCapacity() {
         let budget = ContextBudget(contextSize: 1000, reservedGenerationTokens: 200, systemTokens: 100)
         #expect(budget.availableConversationTokens == 700)

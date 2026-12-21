@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @State private var viewModel: ChatViewModel
@@ -9,6 +10,7 @@ struct ContentView: View {
     @State private var conversationToDelete: UUID?
     @State private var showingRename = false
     @State private var renameText = ""
+    @State private var showingFileImporter = false
 
     init(modelContext: ModelContext) {
         _viewModel = State(initialValue: ChatViewModel(modelContext: modelContext,
@@ -156,7 +158,10 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
 
                                 if message.isUser {
-                                    Text(message.content)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        if !message.attachments.isEmpty { attachmentLabels(message.attachments) }
+                                        Text(message.content)
+                                    }
                                         .textSelection(.enabled)
                                         .frame(
                                             maxWidth: .infinity,
@@ -193,6 +198,7 @@ struct ContentView: View {
     private var composer: some View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 12) {
+                if !viewModel.pendingAttachments.isEmpty { attachmentLabels(viewModel.pendingAttachments, removable: true) }
                 TextField(
                     "Ask anything...",
                     text: $viewModel.prompt,
@@ -203,6 +209,12 @@ struct ContentView: View {
                 .lineLimit(2...8)
 
                 HStack {
+                    Button { showingFileImporter = true } label: {
+                        Image(systemName: "paperclip")
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(viewModel.isGenerating)
+                    .help("Attach files")
                     Spacer()
 
                     Button {
@@ -242,6 +254,30 @@ struct ContentView: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity)
+        .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.pdf, .plainText, .json, .xml, .commaSeparatedText, .sourceCode], allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { viewModel.addAttachments(from: urls) }
+            if case .failure(let error) = result { viewModel.errorMessage = error.localizedDescription }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            viewModel.addAttachments(from: urls)
+            return true
+        }
+    }
+
+    @ViewBuilder
+    private func attachmentLabels(_ attachments: [ChatAttachment], removable: Bool = false) -> some View {
+        HStack(spacing: 6) {
+            ForEach(attachments) { attachment in
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.text")
+                    Text(attachment.filename).lineLimit(1)
+                    if removable { Button { viewModel.removePendingAttachment(attachment.id) } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain) }
+                }
+                .font(.caption)
+                .padding(.horizontal, 7).padding(.vertical, 4)
+                .background(.secondary.opacity(0.12), in: Capsule())
+            }
+        }
     }
 }
 

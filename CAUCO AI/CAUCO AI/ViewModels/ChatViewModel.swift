@@ -15,6 +15,7 @@ final class ChatViewModel {
     var messages: [ChatMessage] = []
     var isGenerating = false
     var errorMessage: String?
+    var pendingAttachments: [ChatAttachment] = []
     private(set) var contextUsageText: String?
     private(set) var conversations: [ConversationSummary] = []
     private let repository: ConversationRepository
@@ -39,7 +40,7 @@ final class ChatViewModel {
             refreshConversationList()
             UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.selectedConversationKey)
             messages = try repository.fetchMessages(conversationID: conversation.id).map {
-                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
+                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user", attachments: Self.decodeAttachments($0.attachmentData))
             }
             if let transcript = try repository.fetchTranscript(conversationID: conversation.id) {
                 try sessionManager.restoreSession(for: conversation.id, transcriptData: transcript)
@@ -87,7 +88,7 @@ final class ChatViewModel {
             try sessionManager.releaseSession(for: conversationID)
             conversationID = conversation.id
             messages = try repository.fetchMessages(conversationID: id).map {
-                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
+                ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user", attachments: Self.decodeAttachments($0.attachmentData))
             }
             prompt = ""; errorMessage = nil
             UserDefaults.standard.set(id.uuidString, forKey: Self.selectedConversationKey)
@@ -113,7 +114,7 @@ final class ChatViewModel {
                 try sessionManager.createSession(for: replacement.id)
                 conversationID = replacement.id
                 messages = try repository.fetchMessages(conversationID: replacement.id).map {
-                    ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user")
+                    ChatMessage(id: $0.id, content: $0.content, isUser: $0.role == "user", attachments: Self.decodeAttachments($0.attachmentData))
                 }
                 UserDefaults.standard.set(replacement.id.uuidString, forKey: Self.selectedConversationKey)
             } else { try repository.deleteConversation(id: id) }
@@ -127,6 +128,28 @@ final class ChatViewModel {
         }
         return value
     }
+
+    private static func decodeAttachments(_ data: Data?) -> [ChatAttachment] {
+        guard let data else { return [] }
+        return (try? JSONDecoder().decode([ChatAttachment].self, from: data)) ?? []
+    }
+
+    func addAttachments(from urls: [URL]) {
+        guard !isGenerating else { return }
+        Task { @MainActor in
+            do {
+                let extracted = try await withThrowingTaskGroup(of: ChatAttachment.self) { group -> [ChatAttachment] in
+                    for url in urls { group.addTask { try AttachmentExtractionService().extract(url: url) } }
+                    var values: [ChatAttachment] = []
+                    for try await value in group { values.append(value) }
+                    return values
+                }
+                pendingAttachments.append(contentsOf: extracted)
+            } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func removePendingAttachment(_ id: UUID) { pendingAttachments.removeAll { $0.id == id } }
 
     private func persistAndReleaseCurrentSession() throws {
         try persistCurrentSession()
@@ -159,8 +182,10 @@ final class ChatViewModel {
         isGenerating = true
 
         messages.append(
-            ChatMessage(content: input, isUser: true)
+            ChatMessage(content: input, isUser: true, attachments: pendingAttachments)
         )
+        let attachments = pendingAttachments
+        pendingAttachments = []
 
         if messages.filter(\.isUser).count == 1 {
             let title = String(input.prefix(48))
@@ -183,7 +208,8 @@ final class ChatViewModel {
             defer { isGenerating = false }
 
             do {
-                try await sessionManager.streamResponse(for: conversationID, prompt: input) { partial in
+                let attachmentPrompt = attachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
+                try await sessionManager.streamResponse(for: conversationID, prompt: input + attachmentPrompt) { partial in
                     if let index = self.messages.firstIndex(
                         where: { $0.id == responseID }
                     ) {
