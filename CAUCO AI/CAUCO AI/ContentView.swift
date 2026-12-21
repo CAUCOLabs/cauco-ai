@@ -71,6 +71,12 @@ struct ContentView: View {
                     }
                     .contentShape(Rectangle())
                     .onTapGesture { viewModel.selectConversation(conversation.id) }
+                    .padding(.vertical, 3)
+                    .listRowBackground(
+                        conversation.id == viewModel.conversationID
+                            ? RoundedRectangle(cornerRadius: 7).fill(Color.accentColor.opacity(0.14))
+                            : nil
+                    )
                     .opacity(viewModel.isGenerating && conversation.id != viewModel.conversationID ? 0.5 : 1)
                 }
             }
@@ -212,6 +218,7 @@ struct ContentView: View {
                 }
             }
             .padding(16)
+            .padding(.bottom, 2)
             .background(
                 .quaternary.opacity(0.35),
                 in: RoundedRectangle(cornerRadius: 18)

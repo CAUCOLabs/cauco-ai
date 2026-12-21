@@ -1,9 +1,37 @@
 import Foundation
 import Testing
 import SwiftData
+import Markdown
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func markdownListASTRetainsSeparateItemsForRendering() {
+        let separate = Markdown.Document(parsing: "- Kivy\n- Swift")
+        #expect(separate.children.compactMap { $0 as? UnorderedList }.first.map { Array($0.children).count } == 2)
+        let ordered = Markdown.Document(parsing: "1. seguridad\n2. Kotlin")
+        #expect(ordered.children.compactMap { $0 as? OrderedList }.first.map { Array($0.children).count } == 2)
+    }
+    @Test func markdownNormalizationUnwrapsOrdinaryResponsesOnly() {
+        let source = "```markdown\nHere is the answer.\n\nIt has two paragraphs.\n```"
+        #expect(MarkdownNormalizer.normalize(source) == "Here is the answer.\n\nIt has two paragraphs.")
+    }
+
+    @Test func markdownNormalizationPreservesSourceAndNestedCode() {
+        let sourceExample = "```markdown\n# Example\n- item\n```"
+        let nested = "```markdown\nHere is code:\n\n```swift\nlet value = 1\n```\n```"
+        #expect(MarkdownNormalizer.normalize(sourceExample) == sourceExample)
+        #expect(MarkdownNormalizer.normalize(nested) == nested)
+    }
+
+    @Test func markdownNormalizationHandlesIncompleteStreamingFence() {
+        let partial = "```markdown\nThis is still an ordinary response."
+        #expect(MarkdownNormalizer.normalize(partial) == "This is still an ordinary response.")
+    }
+
+    @Test func markdownNormalizationPreservesUnrelatedContent() {
+        let code = "```swift\nlet value = 1\n```"
+        #expect(MarkdownNormalizer.normalize(code) == code)
+    }
     private func container() throws -> ModelContainer {
         try ModelContainer(for: Conversation.self, ConversationMessage.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
     }
