@@ -13,6 +13,7 @@ import FoundationModels
 struct CAUCO_AIApp: App {
     private let container: ModelContainer
     @State private var settings = AppSettings()
+    @State private var mcpManager = MCPServerManager()
 
     init() {
         do { container = try ConversationPersistence.makeContainer() }
@@ -21,9 +22,9 @@ struct CAUCO_AIApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView(modelContext: container.mainContext, settings: settings)
-                .task { await MCPDevelopmentState.shared.startup() }
+            ContentView(modelContext: container.mainContext, settings: settings, mcpManager: mcpManager)
+                .task { await mcpManager.connectAutomatically() }
         }
-        Settings { SettingsView(settings: settings, model: .default) }
+        Settings { SettingsView(settings: settings, model: .default, mcpManager: mcpManager) }
     }
 }

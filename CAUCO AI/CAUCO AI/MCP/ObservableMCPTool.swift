@@ -2,6 +2,12 @@ import Foundation
 import FoundationModels
 import MCP
 
+final class MCPAuthorizationBox: @unchecked Sendable {
+    private let lock = NSLock(); private var authorized = false
+    func set(_ value: Bool) { lock.lock(); authorized = value; lock.unlock() }
+    func isAuthorized() -> Bool { lock.lock(); defer { lock.unlock() }; return authorized }
+}
+
 /// Application-level adapter around the official MCP Foundation Models bridge.
 struct ObservableMCPTool: FoundationModels.Tool, Sendable {
     let serverID: String
@@ -14,10 +20,12 @@ struct ObservableMCPTool: FoundationModels.Tool, Sendable {
     let onInvocation: (@Sendable (MCPInvocationRecord) -> Void)?
     var includesSchemaInInstructions: Bool { true }
 
-    init(serverID: String, modelName: String, bridge: Client.LanguageModelTool, authorized: @escaping @Sendable () -> Bool, onInvocation: (@Sendable (MCPInvocationRecord) -> Void)? = nil) {
+    init(serverID: String, displayName: String, modelName: String, bridge: Client.LanguageModelTool, authorized: @escaping @Sendable () -> Bool, onInvocation: (@Sendable (MCPInvocationRecord) -> Void)? = nil) throws {
         self.serverID = serverID; originalName = bridge.name
         name = "mcp_\(serverID.replacingOccurrences(of: "-", with: "_"))_\(modelName)"
-        description = bridge.description; parameters = bridge.parameters; self.bridge = bridge; isAuthorized = authorized; self.onInvocation = onInvocation
+        description = "\(displayName): \(bridge.description)"
+        parameters = try GenerationSchema(jsonSchema: bridge.tool.inputSchema, name: name)
+        self.bridge = bridge; isAuthorized = authorized; self.onInvocation = onInvocation
     }
 
     func call(arguments: GeneratedContent) async throws -> String {

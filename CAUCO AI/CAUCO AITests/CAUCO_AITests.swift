@@ -7,6 +7,47 @@ import FoundationModels
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test @MainActor func liveDualHTTPAdapterRoutingIsDeterministic() async throws {
+        let suite = "CAUCO-AI-live-routing-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MCPConfigurationStore(defaults: defaults)
+        let manager = MCPServerManager(store: store)
+        manager.add(displayName: "UUID Alpha", endpoint: "http://127.0.0.1:38473/mcp")
+        manager.add(displayName: "UUID Beta", endpoint: "http://127.0.0.1:38474/mcp")
+        let servers = manager.configurations
+        #expect(servers.count == 2)
+        var records: [ToolExecution] = []
+        manager.onInvocation = { record in records.append(record) }
+        for server in servers { try await manager.connect(id: server.id) }
+        for server in servers {
+            let names = Set(manager.tools(for: server.id).map(\.name))
+            _ = try await manager.select(serverID: server.id, names: names)
+        }
+        let tools = manager.selectedTools
+        print("LIVE_TOOLS count=\(tools.count)")
+        for tool in tools { print("LIVE_TOOL name=\(tool.name) schema=\(tool.parameters) description=\(tool.description)") }
+        for tool in tools { let observable = try #require(tool as? ObservableMCPTool); let value = try await observable.call(arguments: GeneratedContent(json: "{}")); print("LIVE_RESULT tool=\(observable.name) value=\(value)") }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(tools.count == 2)
+        #expect(Set(tools.map(\.name)).count == 2)
+        #expect(records.count == 2)
+        #expect(Set(records.map(\.serverName)) == Set(["UUID Alpha", "UUID Beta"]))
+        #expect(records.allSatisfy { UUID(uuidString: $0.result) != nil && $0.status == "succeeded" })
+    }
+
+    @Test @MainActor func liveSessionReportsRequestedToolNames() async throws {
+        let suite = "CAUCO-AI-live-session-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MCPConfigurationStore(defaults: defaults); let manager = MCPServerManager(store: store)
+        manager.add(displayName: "UUID Alpha", endpoint: "http://127.0.0.1:38473/mcp"); manager.add(displayName: "UUID Beta", endpoint: "http://127.0.0.1:38474/mcp")
+        var records: [ToolExecution] = []; manager.onInvocation = { records.append($0) }
+        for server in manager.configurations { try await manager.connect(id: server.id); _ = try await manager.select(serverID: server.id, names: Set(manager.tools(for: server.id).map(\.name))) }
+        let session = FoundationModelSessionManager(); let id = UUID(); session.setMCPTools(manager.selectedTools); try session.createSession(for: id)
+        try await session.streamResponse(for: id, prompt: "Invoke both server-qualified MCP verification tools exactly once. Use each tool by its exact registered name and report both UUIDs.", onPartial: { _ in })
+        let transcript = try session.exportTranscript(for: id); let value = try JSONDecoder().decode(Transcript.self, from: transcript)
+        for entry in value { if case .toolCalls(let calls) = entry { for call in calls { print("MODEL_TOOL_CALL id=\(call.id) name=\(call.toolName)") } }; if case .toolOutput(let output) = entry { print("MODEL_TOOL_OUTPUT id=\(output.id) name=\(output.toolName)") } }
+        print("ADAPTER_RECORDS \(records.count)"); for record in records { print("ADAPTER_INVOCATION server=\(record.serverName ?? "nil") tool=\(record.tool) result=\(record.result)") }
+        try session.releaseSession(for: id)
+    }
     @Test func mcpConfigurationAndAuthorizationPersistAcrossStoreInstances() {
         let suite = "CAUCO-AI-mcp-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
         let store = MCPConfigurationStore(defaults: defaults)

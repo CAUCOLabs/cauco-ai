@@ -23,6 +23,7 @@ final class ChatViewModel {
     private let repository: ConversationRepository
     private let sessionManager: FoundationModelSessionManager
     private var generationTask: Task<Void, Never>?
+    private var pendingMCPTools: [any Tool]?
     private(set) var conversationID: UUID
 
     init(modelContext: ModelContext,
@@ -67,7 +68,7 @@ final class ChatViewModel {
     }
 
     func applyMCPTools(_ tools: [any Tool]) {
-        guard !isGenerating else { return }
+        guard !isGenerating else { pendingMCPTools = tools; return }
         do { try sessionManager.reconfigureMCPTools(tools, for: conversationID) }
         catch { errorMessage = "MCP tools could not be applied to this conversation." }
     }
@@ -233,7 +234,7 @@ final class ChatViewModel {
             self.toolActivityText = "Calculator activity"
         }
         generationTask = Task { @MainActor in
-            defer { isGenerating = false }
+            defer { isGenerating = false; if let pending = pendingMCPTools { pendingMCPTools = nil; applyMCPTools(pending) } }
 
             do {
                 let attachmentPrompt = attachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()

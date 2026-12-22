@@ -12,17 +12,16 @@ struct ContentView: View {
     @State private var showingRename = false
     @State private var renameText = ""
     @State private var showingFileImporter = false
-    @State private var mcpState = MCPDevelopmentState.shared
+    let mcpManager: MCPServerManager
 
-    init(modelContext: ModelContext, settings: AppSettings) {
+    init(modelContext: ModelContext, settings: AppSettings, mcpManager: MCPServerManager) {
         self.settings = settings
+        self.mcpManager = mcpManager
         let sessionManager = FoundationModelSessionManager(settings: settings)
         let viewModel = ChatViewModel(modelContext: modelContext, sessionManager: sessionManager)
         _viewModel = State(initialValue: viewModel)
-        MCPDevelopmentState.shared.onSelectionChanged = { [weak viewModel] tools in
-            viewModel?.applyMCPTools(tools)
-        }
-        MCPDevelopmentState.shared.onExecution = { [weak viewModel] execution in viewModel?.recordMCPExecution(execution) }
+        mcpManager.onInvocation = { [weak viewModel] execution in viewModel?.recordMCPExecution(execution) }
+        mcpManager.onToolsChanged = { [weak viewModel] tools in viewModel?.applyMCPTools(tools) }
     }
 
     var body: some View {
@@ -39,7 +38,7 @@ struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .preferredColorScheme(settings.appearance == .system ? nil : settings.appearance == .dark ? .dark : .light)
         .frame(minWidth: 850, minHeight: 550)
-        .task { viewModel.applyMCPTools(mcpState.selectedTools) }
+        .task { await mcpManager.connectAutomatically(); viewModel.applyMCPTools(mcpManager.selectedTools) }
         .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) {
                 if let id = conversationToDelete { viewModel.deleteConversation(id) }
@@ -323,5 +322,5 @@ struct ContentView: View {
 
 #Preview {
     let container = try! ConversationPersistence.makeContainer()
-    ContentView(modelContext: container.mainContext, settings: AppSettings())
+    ContentView(modelContext: container.mainContext, settings: AppSettings(), mcpManager: MCPServerManager())
 }
