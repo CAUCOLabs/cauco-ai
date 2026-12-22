@@ -2,6 +2,8 @@ import Foundation
 import Testing
 import SwiftData
 import Markdown
+import MCP
+import FoundationModels
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
@@ -58,6 +60,74 @@ struct CAUCO_AITests {
     @Test func nativeToolRegistryContainsOnlyExplicitCalculatorTool() {
         let tools = NativeToolRegistry.tools()
         #expect(tools.count == 1)
+    }
+
+    @Test func mcpBudgetUsesContextFractionAndRejectsOverflow() {
+        let budget = MCPToolBudget(contextSize: 8192, fraction: 0.15, maximumToolCount: 5)
+        #expect(budget.schemaTokenBudget == 1228)
+        #expect(throws: MCPToolBudgetError.tooManyTools(6, 5)) { try budget.validate(toolCount: 6, schemaTokens: 1) }
+        #expect(throws: MCPToolBudgetError.budgetExceeded(1229, 1228)) { try budget.validate(toolCount: 1, schemaTokens: 1229) }
+    }
+
+    @Test @MainActor func developmentMCPServerDiscoversAndSelectsOfficialBridgedTools() async throws {
+        let policy = MCPApprovalPolicy(allowedServers: ["development-in-memory"], allowedTools: ["convert_temperature", "calculate_rectangle_area"])
+        let manager = MCPConnectionManager(approvalPolicy: policy)
+        try await manager.connectDevelopmentServer()
+        #expect(manager.discoveredTools.map(\.name) == ["convert_temperature", "calculate_rectangle_area", "get_server_verification_code"])
+        #expect(manager.catalog.map(\.id) == ["development-in-memory::convert_temperature", "development-in-memory::calculate_rectangle_area", "development-in-memory::get_server_verification_code"])
+        #expect(manager.catalog.map(\.name).count == Set(manager.catalog.map(\.name)).count)
+        let selection = try await manager.selectTools(named: ["convert_temperature", "calculate_rectangle_area"])
+        #expect(selection.tools.count == 2)
+        #expect(selection.schemaTokens > 0)
+        await manager.disconnect()
+    }
+
+    @Test @MainActor func selectedMCPToolsReachSessionAlongsideCalculatorAndExecute() async throws {
+        let policy = MCPApprovalPolicy(allowedServers: ["development-in-memory"], allowedTools: ["convert_temperature", "calculate_rectangle_area"])
+        let manager = MCPConnectionManager(approvalPolicy: policy)
+        try await manager.connectDevelopmentServer()
+        let selection = try await manager.selectTools(named: ["convert_temperature", "calculate_rectangle_area"])
+        let bridgedTemperature = try #require(selection.tools.first(where: { $0.name == "convert_temperature" }))
+        let result = try await bridgedTemperature.call(arguments: GeneratedContent(json: #"{"value":100,"source_unit":"celsius","target_unit":"fahrenheit"}"#))
+        #expect(result == "212.0")
+        let sessionManager = FoundationModelSessionManager()
+        let id = UUID()
+        sessionManager.setMCPTools(selection.tools)
+        try sessionManager.createSession(for: id)
+        #expect(try sessionManager.registeredToolNames(for: id) == ["calculator", "convert_temperature", "calculate_rectangle_area"])
+        let transcript = try sessionManager.exportTranscript(for: id)
+        try sessionManager.releaseSession(for: id)
+        try sessionManager.restoreSession(for: id, transcriptData: transcript)
+        #expect(try sessionManager.registeredToolNames(for: id) == ["calculator", "convert_temperature", "calculate_rectangle_area"])
+        await manager.disconnect()
+    }
+
+    #if DEBUG
+    @Test @MainActor func verificationToolReturnsServerGeneratedUUIDThroughOfficialBridge() async throws {
+        let policy = MCPApprovalPolicy(allowedServers: ["development-in-memory"], allowedTools: ["get_server_verification_code"])
+        let manager = MCPConnectionManager(approvalPolicy: policy)
+        var recorded: String?
+        manager.onServerInvocation = { _, _, result, _, _ in recorded = result }
+        try await manager.connectDevelopmentServer()
+        let selection = try await manager.selectTools(named: ["get_server_verification_code"])
+        let tool = try #require(selection.tools.first)
+        let result = try await tool.call(arguments: GeneratedContent(json: "{}"))
+        #expect(UUID(uuidString: result) != nil)
+        #expect(recorded == result)
+        await manager.disconnect()
+    }
+    #endif
+
+    @Test @MainActor func mcpSelectionRejectsUnavailableToolWithoutSubstitution() async throws {
+        let policy = MCPApprovalPolicy(allowedServers: ["development-in-memory"], allowedTools: ["convert_temperature"])
+        let manager = MCPConnectionManager(approvalPolicy: policy)
+        try await manager.connectDevelopmentServer()
+        do {
+            _ = try await manager.selectTools(named: ["missing_tool"])
+            Issue.record("Unavailable MCP tool was accepted")
+        } catch MCPConnectionError.toolUnavailable(["missing_tool"]) {
+        }
+        await manager.disconnect()
     }
     @Test func markdownListASTRetainsSeparateItemsForRendering() {
         let separate = Markdown.Document(parsing: "- Kivy\n- Swift")

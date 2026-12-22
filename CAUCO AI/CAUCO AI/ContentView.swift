@@ -12,11 +12,17 @@ struct ContentView: View {
     @State private var showingRename = false
     @State private var renameText = ""
     @State private var showingFileImporter = false
+    @State private var mcpState = MCPDevelopmentState.shared
 
     init(modelContext: ModelContext, settings: AppSettings) {
         self.settings = settings
-        _viewModel = State(initialValue: ChatViewModel(modelContext: modelContext,
-                                                       sessionManager: FoundationModelSessionManager(settings: settings)))
+        let sessionManager = FoundationModelSessionManager(settings: settings)
+        let viewModel = ChatViewModel(modelContext: modelContext, sessionManager: sessionManager)
+        _viewModel = State(initialValue: viewModel)
+        MCPDevelopmentState.shared.onSelectionChanged = { [weak viewModel] tools in
+            viewModel?.applyMCPTools(tools)
+        }
+        MCPDevelopmentState.shared.onExecution = { [weak viewModel] execution in viewModel?.recordMCPExecution(execution) }
     }
 
     var body: some View {
@@ -33,6 +39,7 @@ struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .preferredColorScheme(settings.appearance == .system ? nil : settings.appearance == .dark ? .dark : .light)
         .frame(minWidth: 850, minHeight: 550)
+        .task { viewModel.applyMCPTools(mcpState.selectedTools) }
         .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) {
                 if let id = conversationToDelete { viewModel.deleteConversation(id) }
@@ -177,14 +184,28 @@ struct ContentView: View {
                                             alignment: .leading
                                         )
                                 } else {
-                                    if !message.toolExecutions.isEmpty {
+                                    let calculatorExecutions = message.toolExecutions.filter { $0.serverName == nil }
+                                    let mcpExecutions = message.toolExecutions.filter { $0.serverName != nil }
+                                    if !calculatorExecutions.isEmpty {
                                         DisclosureGroup("Calculator activity") {
-                                            ForEach(message.toolExecutions) { execution in
+                                            ForEach(calculatorExecutions) { execution in
                                                 Text(execution.expression.map { "\($0) = \(execution.result)" } ?? "\(execution.left) \(execution.operation) \(execution.right) = \(execution.result)")
                                                     .font(.system(size: settings.textSize * 0.8, design: .monospaced))
                                             }
                                         }
                                         .foregroundStyle(.secondary)
+                                    }
+                                    if !mcpExecutions.isEmpty {
+                                        DisclosureGroup("MCP activity") {
+                                            ForEach(mcpExecutions) { execution in
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text("\(execution.serverName ?? "MCP") · \(execution.tool)").fontWeight(.semibold)
+                                                    Text("Arguments: \(execution.arguments ?? "{}")")
+                                                    Text("Result: \(execution.result)")
+                                                    Text("Status: \(execution.status ?? "unknown") · \(execution.durationMilliseconds ?? 0) ms")
+                                                }.font(.system(size: settings.textSize * 0.8, design: .monospaced))
+                                            }
+                                        }.foregroundStyle(.secondary)
                                     }
                                     MarkdownMessageView(
                                         content: message.content,

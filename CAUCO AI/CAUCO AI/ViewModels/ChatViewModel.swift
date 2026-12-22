@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftData
+import FoundationModels
 
 @MainActor
 @Observable
@@ -63,6 +64,17 @@ final class ChatViewModel {
                 ConversationSummary(id: $0.id, title: $0.title, modifiedAt: $0.modifiedAt)
             }
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func applyMCPTools(_ tools: [any Tool]) {
+        guard !isGenerating else { return }
+        do { try sessionManager.reconfigureMCPTools(tools, for: conversationID) }
+        catch { errorMessage = "MCP tools could not be applied to this conversation." }
+    }
+
+    func recordMCPExecution(_ execution: ToolExecution) {
+        guard let index = messages.lastIndex(where: { !$0.isUser }) else { return }
+        messages[index].toolExecutions.append(execution)
     }
 
     func newConversation() {

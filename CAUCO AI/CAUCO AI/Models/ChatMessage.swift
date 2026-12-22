@@ -17,16 +17,25 @@ struct ToolExecution: Codable, Equatable, Identifiable {
     let result: String
 
     let expression: String?
+    let serverName: String?
+    let arguments: String?
+    let status: String?
+    let durationMilliseconds: Int?
 
     init(tool: String, expression: String, result: String) {
-        self.tool = tool; self.expression = expression; self.operation = "expression"; self.left = 0; self.right = 0; self.result = result
+        self.tool = tool; self.expression = expression; self.operation = "expression"; self.left = 0; self.right = 0; self.result = result; serverName = nil; arguments = nil; status = nil; durationMilliseconds = nil
     }
 
     init(tool: String, operation: String, left: Double, right: Double, result: String) {
-        self.tool = tool; self.expression = nil; self.operation = operation; self.left = left; self.right = right; self.result = result
+        self.tool = tool; self.expression = nil; self.operation = operation; self.left = left; self.right = right; self.result = result; serverName = nil; arguments = nil; status = nil; durationMilliseconds = nil
     }
 
-    enum CodingKeys: String, CodingKey { case tool, expression, operation, left, right, result }
+    init(serverName: String, tool: String, arguments: String, result: String, status: String, durationMilliseconds: Int) {
+        self.tool = tool; self.operation = "mcp"; self.left = 0; self.right = 0; self.result = result; expression = nil
+        self.serverName = serverName; self.arguments = arguments; self.status = status; self.durationMilliseconds = durationMilliseconds
+    }
+
+    enum CodingKeys: String, CodingKey { case tool, expression, operation, left, right, result, serverName, arguments, status, durationMilliseconds }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         tool = try c.decode(String.self, forKey: .tool)
@@ -34,6 +43,7 @@ struct ToolExecution: Codable, Equatable, Identifiable {
         operation = try c.decode(String.self, forKey: .operation)
         left = try c.decode(Double.self, forKey: .left); right = try c.decode(Double.self, forKey: .right)
         result = try c.decode(String.self, forKey: .result)
+        serverName = try c.decodeIfPresent(String.self, forKey: .serverName); arguments = try c.decodeIfPresent(String.self, forKey: .arguments); status = try c.decodeIfPresent(String.self, forKey: .status); durationMilliseconds = try c.decodeIfPresent(Int.self, forKey: .durationMilliseconds)
     }
 }
 
