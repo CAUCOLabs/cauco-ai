@@ -7,20 +7,34 @@ final class MCPConnectionManager {
     var onServerInvocation: (@MainActor (String, String, String, String, Int) -> Void)?
     private(set) var registry = MCPServerRegistry()
     private(set) var discoveredTools: [Client.LanguageModelTool] = []
-    var catalog: [MCPToolCatalogEntry] { discoveredTools.map { MCPToolCatalogEntry(tool: $0, serverID: "development-in-memory") } }
+    var catalog: [MCPToolCatalogEntry] {
+        #if DEBUG
+        return discoveredTools.map { MCPToolCatalogEntry(tool: $0, serverID: "development-in-memory") }
+        #else
+        return []
+        #endif
+    }
     private(set) var selectedToolNames: Set<String> = []
     private(set) var selectedSchemaTokens = 0
     private var client: Client?
     private var server: MCP.Server?
+    private var connecting = false
+    private var explicitlyDisconnected = false
     private let budget: MCPToolBudget
     private let approvalPolicy: MCPApprovalPolicy
     var status: String { client == nil ? "Disconnected" : "Connected" }
+    var isConnecting: Bool { connecting }
 
-    init(budget: MCPToolBudget = MCPToolBudget(), approvalPolicy: MCPApprovalPolicy = MCPApprovalPolicy()) {
-        self.budget = budget; self.approvalPolicy = approvalPolicy
+    init(budget: MCPToolBudget = MCPToolBudget(), approvalPolicy: MCPApprovalPolicy = MCPApprovalPolicy(), store: MCPConfigurationStore = MCPConfigurationStore()) {
+        self.budget = budget; self.approvalPolicy = approvalPolicy; registry = MCPServerRegistry(store: store)
     }
 
     func connectDevelopmentServer() async throws {
+        #if !DEBUG
+        throw MCPConnectionError.developmentServerUnavailable
+        #else
+        guard !connecting else { return }; guard client == nil else { return }
+        connecting = true; defer { connecting = false }; explicitlyDisconnected = false
         registry.registerDevelopmentServer()
         let server = MCP.Server(name: "cauco-development-mcp", version: "1.0.0")
         await server.addTool(MCP.Tool(name: "convert_temperature", description: "Converts a temperature between Celsius and Fahrenheit.", inputSchema: ["type": "object", "properties": ["value": ["type": "number"], "source_unit": ["type": "string"], "target_unit": ["type": "string"]], "required": ["value", "source_unit", "target_unit"]])) { [weak self] args, _ in
@@ -50,6 +64,11 @@ final class MCPConnectionManager {
         discoveredTools = try await client.listLanguageModelTools { [approvalPolicy] tool, _ in
             approvalPolicy.allows(server: "development-in-memory", tool: tool.name)
         }
+        let configured = registry.servers.first(where: { $0.id == "development-in-memory" })
+        let fingerprints = Dictionary(uniqueKeysWithValues: catalog.map { ($0.name, $0.schemaFingerprint) })
+        let restored = Set((configured?.authorizedTools ?? [:]).compactMap { name, fingerprint in fingerprints[name] == fingerprint && !fingerprint.isEmpty ? name : nil })
+        if !restored.isEmpty { _ = try? await selectTools(named: restored) }
+        #endif
     }
 
     nonisolated private func json(_ args: [String: Value]) -> String { (try? String(data: JSONEncoder().encode(args), encoding: .utf8)) ?? "{}" }
@@ -61,10 +80,20 @@ final class MCPConnectionManager {
         let tokens = try await SystemLanguageModel.default.tokenCount(for: selected)
         try budget.validate(toolCount: selected.count, schemaTokens: tokens)
         selectedToolNames = names; selectedSchemaTokens = tokens
+        if var configured = registry.servers.first(where: { $0.id == "development-in-memory" }) { configured.authorizedTools = Dictionary(uniqueKeysWithValues: catalog.filter { names.contains($0.name) }.map { ($0.name, $0.schemaFingerprint) }); registry.update(configured) }
         return MCPToolSelection(tools: selected, schemaTokens: tokens)
     }
 
-    func disconnect() async { await client?.disconnect(); await server?.stop(); client = nil; server = nil }
+    func disconnect() async { explicitlyDisconnected = true; await client?.disconnect(); await server?.stop(); client = nil; server = nil; discoveredTools = []; selectedToolNames = []; selectedSchemaTokens = 0 }
+    func reconnect() async throws { await disconnect(); explicitlyDisconnected = false; try await connectDevelopmentServer() }
+    var restoredTools: [any FoundationModels.Tool] { discoveredTools.filter { selectedToolNames.contains($0.name) } }
+    func updateDevelopmentConfiguration(enabled: Bool?, autoConnect: Bool?) {
+        registry.registerDevelopmentServer()
+        guard var value = registry.servers.first(where: { $0.id == "development-in-memory" }) else { return }
+        if let enabled { value.enabled = enabled }
+        if let autoConnect { value.autoConnect = autoConnect }
+        registry.update(value)
+    }
 }
 
-enum MCPConnectionError: Error, Equatable, LocalizedError { case toolUnavailable(Set<String>); var errorDescription: String? { switch self { case .toolUnavailable(let names): "Unavailable MCP tool selection: \(names.sorted().joined(separator: ", "))." } } }
+enum MCPConnectionError: Error, Equatable, LocalizedError { case toolUnavailable(Set<String>), developmentServerUnavailable; var errorDescription: String? { switch self { case .toolUnavailable(let names): "Unavailable MCP tool selection: \(names.sorted().joined(separator: ", "))."; case .developmentServerUnavailable: "Development MCP server is unavailable in Release builds." } } }

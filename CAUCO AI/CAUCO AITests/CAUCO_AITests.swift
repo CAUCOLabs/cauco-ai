@@ -7,6 +7,42 @@ import FoundationModels
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func mcpConfigurationAndAuthorizationPersistAcrossStoreInstances() {
+        let suite = "CAUCO-AI-mcp-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MCPConfigurationStore(defaults: defaults)
+        let server = MCPServerConfiguration(id: "stable", displayName: "Test", enabled: true, autoConnect: true, transport: .inMemory, endpoint: nil, authorizedTools: ["tool": "abc"])
+        store.save(MCPConfigurationDocument(version: 1, servers: [server]))
+        #expect(MCPConfigurationStore(defaults: defaults).load().servers == [server])
+    }
+
+    @Test func mcpToolFingerprintIsDeterministicAndSchemaSensitive() throws {
+        let first = MCP.Tool(name: "tool", description: "A", inputSchema: ["type": "object", "properties": ["a": ["type": "string"]]])
+        let reordered = MCP.Tool(name: "tool", description: "A", inputSchema: ["properties": ["a": ["type": "string"]], "type": "object"])
+        let changed = MCP.Tool(name: "tool", description: "A", inputSchema: ["type": "object", "properties": ["a": ["type": "number"]]])
+        #expect(MCPToolFingerprint.make(first) == MCPToolFingerprint.make(reordered))
+        #expect(MCPToolFingerprint.make(first) != MCPToolFingerprint.make(changed))
+        #expect(MCPToolFingerprint.make(first)?.count == 64)
+    }
+
+    @Test @MainActor func mcpAuthorizationRestoresOnlyMatchingFingerprintAfterFreshManager() async throws {
+        let suite = "CAUCO-AI-mcp-e2e-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        let store = MCPConfigurationStore(defaults: defaults)
+        let policy = MCPApprovalPolicy(allowedServers: ["development-in-memory"], allowedTools: ["get_server_verification_code"])
+        let first = MCPConnectionManager(approvalPolicy: policy, store: store)
+        try await first.connectDevelopmentServer()
+        _ = try await first.selectTools(named: ["get_server_verification_code"])
+        var document = store.load(); document.servers[0].autoConnect = true; store.save(document)
+        let second = MCPConnectionManager(approvalPolicy: policy, store: store)
+        try await second.connectDevelopmentServer()
+        #expect(second.selectedToolNames == ["get_server_verification_code"])
+        #expect(second.selectedSchemaTokens > 0)
+        var changed = store.load(); changed.servers[0].authorizedTools["get_server_verification_code"] = "changed-schema"; store.save(changed)
+        let third = MCPConnectionManager(approvalPolicy: policy, store: store)
+        try await third.connectDevelopmentServer()
+        #expect(third.selectedToolNames.isEmpty)
+        #expect(third.selectedSchemaTokens == 0)
+        await first.disconnect(); await second.disconnect(); await third.disconnect()
+    }
     @Test func settingsPersistValidateAndRestoreDefaults() {
         let suite = "CAUCO-AI-settings-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

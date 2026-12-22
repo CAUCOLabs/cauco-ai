@@ -14,8 +14,10 @@ struct SettingsView: View {
             Form { Text("CAUCO AI").font(.title2); Text("CAUCOLabs"); Text("Version 1.0 (1)"); Text("Powered by Apple Foundation Models"); Text("Licensed under Apache 2.0").foregroundStyle(.secondary) }.tabItem { Label("About", systemImage: "info.circle") }
             #if DEBUG
             Form {
+                Toggle("Enabled", isOn: Binding(get: { mcpState.serverConfiguration?.enabled ?? true }, set: { value in mcpState.manager.updateDevelopmentConfiguration(enabled: value, autoConnect: nil) }))
+                Toggle("Connect automatically", isOn: Binding(get: { mcpState.serverConfiguration?.autoConnect ?? false }, set: { value in mcpState.manager.updateDevelopmentConfiguration(enabled: nil, autoConnect: value) }))
                 LabeledContent("Status", value: mcpState.status)
-                HStack { Button(mcpState.status == "Connected" ? "Disconnect test server" : "Connect test server") { Task { if mcpState.status == "Connected" { await mcpState.disconnect() } else { await mcpState.connect() } } }; if mcpState.isConnecting { ProgressView() } }
+                HStack { Button(mcpState.status == "Connected" ? "Disconnect" : "Connect") { Task { if mcpState.status == "Connected" { await mcpState.disconnect() } else { await mcpState.connect() } } }; Button("Reconnect") { Task { try? await mcpState.manager.reconnect() } }; if mcpState.isConnecting { ProgressView() } }
                 if !mcpState.discoveredNames.isEmpty {
                     Text("Discovered tools").font(.headline)
                     ForEach(mcpState.catalog) { tool in

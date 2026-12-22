@@ -22,6 +22,7 @@ struct CAUCO_AIApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(modelContext: container.mainContext, settings: settings)
+                .task { await MCPDevelopmentState.shared.startup() }
         }
         Settings { SettingsView(settings: settings, model: .default) }
     }
