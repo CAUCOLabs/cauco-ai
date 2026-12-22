@@ -145,7 +145,7 @@ final class MCPConnectionManager {
         return MCPToolSelection(tools: selected, modelTools: modelTools, schemaTokens: tokens)
     }
 
-    func disconnect() async { explicitlyDisconnected = true; await client?.disconnect(); await server?.stop(); client = nil; server = nil; httpTransport = nil; discoveredTools = []; selectedToolNames = []; selectedSchemaTokens = 0; selectedModelTools = [] }
+    func disconnect() async { explicitlyDisconnected = true; for box in authorizationBoxes.values { box.set(false) }; await client?.disconnect(); await server?.stop(); client = nil; server = nil; httpTransport = nil; discoveredTools = []; selectedToolNames = []; selectedSchemaTokens = 0; selectedModelTools = [] }
     func reconnect() async throws { await disconnect(); explicitlyDisconnected = false; try await connectDevelopmentServer() }
     var restoredTools: [any FoundationModels.Tool] { selectedModelTools }
 }

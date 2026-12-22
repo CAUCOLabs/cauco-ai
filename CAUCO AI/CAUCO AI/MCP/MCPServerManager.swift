@@ -21,7 +21,7 @@ final class MCPServerManager {
     init(store: MCPConfigurationStore = MCPConfigurationStore()) { self.store = store; configurations = store.load().servers }
     func add(displayName: String, endpoint: String) { var registry = MCPServerRegistry(store: store); let value = registry.addHTTPServer(displayName: displayName, endpoint: endpoint); configurations = registry.servers; _ = value }
     func update(_ configuration: MCPServerConfiguration) { var registry = MCPServerRegistry(store: store); registry.update(configuration); configurations = registry.servers }
-    func remove(id: String) async { await connections[id]?.disconnect(); connections[id] = nil; var registry = MCPServerRegistry(store: store); registry.remove(id: id); configurations = registry.servers }
+    func remove(id: String) async { await connections[id]?.disconnect(); connections[id] = nil; selections[id] = nil; var registry = MCPServerRegistry(store: store); registry.remove(id: id); configurations = registry.servers; onToolsChanged?(selectedTools) }
     func connect(id: String) async throws {
         guard let configuration = configurations.first(where: { $0.id == id }) else { return }
         let connection = connections[id] ?? MCPConnectionManager(store: store)
@@ -30,9 +30,10 @@ final class MCPServerManager {
         }
         connections[id] = connection
         try await connection.connect(server: configuration)
+        selections[id] = connection.selectedToolNames
         onToolsChanged?(selectedTools)
     }
-    func disconnect(id: String) async { await connections[id]?.disconnect() }
+    func disconnect(id: String) async { await connections[id]?.disconnect(); selections[id] = []; onToolsChanged?(selectedTools) }
     func connectAutomatically() async { for configuration in configurations where configuration.enabled && configuration.autoConnect { try? await connect(id: configuration.id) } }
     func tools(for serverID: String) -> [MCPToolCatalogEntry] { connections[serverID]?.catalog ?? [] }
     func selectedNames(for serverID: String) -> Set<String> { selections[serverID] ?? [] }

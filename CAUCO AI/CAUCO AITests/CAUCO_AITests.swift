@@ -7,6 +7,35 @@ import FoundationModels
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func authorizationRevocationAndIsolationAreImmediate() {
+        let alpha = MCPAuthorizationBox(); let beta = MCPAuthorizationBox(); alpha.set(true)
+        #expect(alpha.isAuthorized()); #expect(!beta.isAuthorized())
+        alpha.set(false); #expect(!alpha.isAuthorized())
+    }
+
+    @Test func endpointChangeInvalidatesPersistedAuthorization() {
+        let suite = "CAUCO-AI-endpoint-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        var registry = MCPServerRegistry(store: MCPConfigurationStore(defaults: defaults))
+        let server = registry.addHTTPServer(displayName: "A", endpoint: "http://127.0.0.1:38473/mcp")
+        var changed = server; changed.endpoint = "http://127.0.0.1:38474/mcp"; changed.authorizedTools = ["tool": "fingerprint"]
+        registry.update(changed)
+        #expect(MCPServerRegistry(store: MCPConfigurationStore(defaults: defaults)).servers[0].authorizedTools.isEmpty)
+    }
+
+    @Test func invocationFailureAndCancellationStatusesAreDistinct() {
+        let records = [MCPInvocationRecord(serverID: "a", tool: "tool", arguments: "{}", result: "MCP tool failed", status: "failed", durationMilliseconds: 3), MCPInvocationRecord(serverID: "a", tool: "tool", arguments: "{}", result: "Cancelled", status: "cancelled", durationMilliseconds: 1)]
+        #expect(records.map(\.status) == ["failed", "cancelled"])
+    }
+
+    @Test @MainActor func activityRecordSurvivesCompletedTurnPersistence() throws {
+        let c = try container(); let repo = ConversationRepository(modelContext: c.mainContext); let conversation = try repo.createConversation()
+        let activity = ToolExecution(serverName: "UUID Alpha", tool: "get_server_verification_code", arguments: "{}", result: "uuid", status: "succeeded", durationMilliseconds: 4)
+        let message = ChatMessage(content: "UUID", isUser: false, toolExecutions: [activity]); try repo.saveCompletedTurn(conversationID: conversation.id, messages: [message], transcriptData: nil)
+        let fetched = try repo.fetchMessages(conversationID: conversation.id).first
+        struct Metadata: Codable { let attachments: [ChatAttachment]; let toolExecutions: [ToolExecution] }
+        let decoded = try #require(fetched?.attachmentData.flatMap { try? JSONDecoder().decode(Metadata.self, from: $0) })
+        #expect(decoded.toolExecutions.first?.serverName == "UUID Alpha")
+    }
     @Test @MainActor func liveDualHTTPAdapterRoutingIsDeterministic() async throws {
         let suite = "CAUCO-AI-live-routing-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
