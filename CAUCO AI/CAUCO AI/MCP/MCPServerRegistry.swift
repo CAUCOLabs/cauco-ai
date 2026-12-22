@@ -12,5 +12,9 @@ struct MCPServerRegistry: Sendable {
         }
         #endif
     }
-    mutating func update(_ server: MCPServerConfiguration) { if let i = document.servers.firstIndex(where: { $0.id == server.id }) { document.servers[i] = server; store.save(document) } }
+    mutating func update(_ server: MCPServerConfiguration) { if let i = document.servers.firstIndex(where: { $0.id == server.id }) { var next = server; if document.servers[i].endpoint != server.endpoint { next.authorizedTools = [:] }; document.servers[i] = next; store.save(document) } }
+    mutating func addHTTPServer(displayName: String, endpoint: String) -> MCPServerConfiguration {
+        let value = MCPServerConfiguration(id: UUID().uuidString, displayName: displayName, enabled: true, autoConnect: false, transport: .streamableHTTP, endpoint: endpoint, authorizedTools: [:]); document.servers.append(value); store.save(document); return value
+    }
+    mutating func remove(id: String) { document.servers.removeAll { $0.id == id }; store.save(document) }
 }

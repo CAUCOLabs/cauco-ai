@@ -18,6 +18,8 @@ struct SettingsView: View {
                 Toggle("Connect automatically", isOn: Binding(get: { mcpState.serverConfiguration?.autoConnect ?? false }, set: { value in mcpState.manager.updateDevelopmentConfiguration(enabled: nil, autoConnect: value) }))
                 LabeledContent("Status", value: mcpState.status)
                 HStack { Button(mcpState.status == "Connected" ? "Disconnect" : "Connect") { Task { if mcpState.status == "Connected" { await mcpState.disconnect() } else { await mcpState.connect() } } }; Button("Reconnect") { Task { try? await mcpState.manager.reconnect() } }; if mcpState.isConnecting { ProgressView() } }
+                TextField("HTTP MCP endpoint", text: $mcpState.httpEndpoint)
+                Button("Connect HTTP MCP server") { Task { await mcpState.connectHTTP() } }
                 if !mcpState.discoveredNames.isEmpty {
                     Text("Discovered tools").font(.headline)
                     ForEach(mcpState.catalog) { tool in

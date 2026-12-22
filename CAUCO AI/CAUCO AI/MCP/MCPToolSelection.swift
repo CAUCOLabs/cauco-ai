@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import FoundationModels
 import CryptoKit
 
 enum MCPToolFingerprint {
@@ -29,6 +30,7 @@ struct MCPToolCatalogEntry: Identifiable, Equatable, Sendable {
 
 struct MCPToolSelection: Sendable {
     let tools: [Client.LanguageModelTool]
+    let modelTools: [any FoundationModels.Tool]
     let schemaTokens: Int
-    init(tools: [Client.LanguageModelTool], schemaTokens: Int) { self.tools = tools; self.schemaTokens = schemaTokens }
+    init(tools: [Client.LanguageModelTool], modelTools: [any FoundationModels.Tool]? = nil, schemaTokens: Int) { self.tools = tools; self.modelTools = modelTools ?? tools; self.schemaTokens = schemaTokens }
 }

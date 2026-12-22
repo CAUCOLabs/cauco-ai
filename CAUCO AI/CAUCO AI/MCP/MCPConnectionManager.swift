@@ -9,15 +9,18 @@ final class MCPConnectionManager {
     private(set) var discoveredTools: [Client.LanguageModelTool] = []
     var catalog: [MCPToolCatalogEntry] {
         #if DEBUG
-        return discoveredTools.map { MCPToolCatalogEntry(tool: $0, serverID: "development-in-memory") }
+        return discoveredTools.map { MCPToolCatalogEntry(tool: $0, serverID: currentServerID) }
         #else
         return []
         #endif
     }
     private(set) var selectedToolNames: Set<String> = []
     private(set) var selectedSchemaTokens = 0
+    private(set) var selectedModelTools: [any FoundationModels.Tool] = []
     private var client: Client?
     private var server: MCP.Server?
+    private var httpTransport: HTTPClientTransport?
+    private var currentServerID = "unconfigured"
     private var connecting = false
     private var explicitlyDisconnected = false
     private let budget: MCPToolBudget
@@ -60,7 +63,7 @@ final class MCPConnectionManager {
         try await server.start(transport: pair.server)
         let client = Client(name: "cauco-ai", version: "1.0.0")
         try await client.connect(transport: pair.client)
-        self.server = server; self.client = client
+        self.server = server; self.client = client; currentServerID = "development-in-memory"
         discoveredTools = try await client.listLanguageModelTools { [approvalPolicy] tool, _ in
             approvalPolicy.allows(server: "development-in-memory", tool: tool.name)
         }
@@ -69,6 +72,50 @@ final class MCPConnectionManager {
         let restored = Set((configured?.authorizedTools ?? [:]).compactMap { name, fingerprint in fingerprints[name] == fingerprint && !fingerprint.isEmpty ? name : nil })
         if !restored.isEmpty { _ = try? await selectTools(named: restored) }
         #endif
+    }
+
+    func connect(server configuration: MCPServerConfiguration) async throws {
+        guard configuration.enabled else { throw MCPConnectionError.serverDisabled }
+        guard configuration.transport == .streamableHTTP else { throw MCPConnectionError.unsupportedTransport }
+        guard let endpointString = configuration.endpoint, let endpoint = URL(string: endpointString), Self.isAllowedEndpoint(endpoint) else { throw MCPConnectionError.invalidEndpoint }
+        guard !connecting, client == nil else { return }
+        connecting = true; defer { connecting = false }
+        let transport = HTTPClientTransport(endpoint: endpoint)
+        let client = Client(name: "cauco-ai", version: "1.0.0")
+        try await client.connect(transport: transport)
+        self.client = client; self.httpTransport = transport; currentServerID = configuration.id
+        discoveredTools = try await client.listLanguageModelTools { [approvalPolicy, serverID = configuration.id] tool, _ in approvalPolicy.allows(server: serverID, tool: tool.name) }
+        let entries = discoveredTools.map { MCPToolCatalogEntry(tool: $0, serverID: configuration.id) }
+        let fingerprints = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0.schemaFingerprint) })
+        let restored = Set(configuration.authorizedTools.compactMap { fingerprints[$0.key] == $0.value && !$0.value.isEmpty ? $0.key : nil })
+        if !restored.isEmpty { _ = try? await selectTools(named: restored) }
+    }
+
+    func connectHTTP(endpoint: String) async throws {
+        let configuration = MCPServerConfiguration(id: "http-loopback", displayName: "HTTP MCP server", enabled: true, autoConnect: false, transport: .streamableHTTP, endpoint: endpoint, authorizedTools: [:])
+        try await connectHTTP(configuration: configuration)
+    }
+
+    private func connectHTTP(configuration: MCPServerConfiguration) async throws {
+        guard let endpointString = configuration.endpoint, let endpoint = URL(string: endpointString), Self.isAllowedEndpoint(endpoint) else { throw MCPConnectionError.invalidEndpoint }
+        guard !connecting, client == nil else { return }
+        connecting = true; defer { connecting = false }
+        let transport = HTTPClientTransport(endpoint: endpoint)
+        let client = Client(name: "cauco-ai", version: "1.0.0")
+        try await client.connect(transport: transport)
+        self.client = client; self.httpTransport = transport; currentServerID = configuration.id
+        discoveredTools = try await client.listLanguageModelTools()
+        let entries = discoveredTools.map { MCPToolCatalogEntry(tool: $0, serverID: configuration.id) }
+        let fingerprints = Dictionary(uniqueKeysWithValues: entries.map { ($0.name, $0.schemaFingerprint) })
+        let restored = Set(configuration.authorizedTools.compactMap { fingerprints[$0.key] == $0.value && !$0.value.isEmpty ? $0.key : nil })
+        if !restored.isEmpty { _ = try? await selectTools(named: restored) }
+    }
+
+    private static func isAllowedEndpoint(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased(), url.fragment == nil else { return false }
+        if scheme == "https" { return true }
+        guard scheme == "http" else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
     }
 
     nonisolated private func json(_ args: [String: Value]) -> String { (try? String(data: JSONEncoder().encode(args), encoding: .utf8)) ?? "{}" }
@@ -80,13 +127,23 @@ final class MCPConnectionManager {
         let tokens = try await SystemLanguageModel.default.tokenCount(for: selected)
         try budget.validate(toolCount: selected.count, schemaTokens: tokens)
         selectedToolNames = names; selectedSchemaTokens = tokens
-        if var configured = registry.servers.first(where: { $0.id == "development-in-memory" }) { configured.authorizedTools = Dictionary(uniqueKeysWithValues: catalog.filter { names.contains($0.name) }.map { ($0.name, $0.schemaFingerprint) }); registry.update(configured) }
-        return MCPToolSelection(tools: selected, schemaTokens: tokens)
+        if var configured = registry.servers.first(where: { $0.id == currentServerID }) { configured.authorizedTools = Dictionary(uniqueKeysWithValues: catalog.filter { names.contains($0.name) }.map { ($0.name, $0.schemaFingerprint) }); registry.update(configured) }
+        let modelTools: [any FoundationModels.Tool]
+        if currentServerID == "development-in-memory" { modelTools = selected }
+        else {
+            modelTools = selected.map { bridge in
+                ObservableMCPTool(serverID: currentServerID, modelName: bridge.name, bridge: bridge, authorized: { true }, onInvocation: { [weak self] record in
+                    Task { @MainActor in self?.onServerInvocation?(record.tool, record.arguments, record.result, record.status, record.durationMilliseconds) }
+                })
+            }
+        }
+        selectedModelTools = modelTools
+        return MCPToolSelection(tools: selected, modelTools: modelTools, schemaTokens: tokens)
     }
 
-    func disconnect() async { explicitlyDisconnected = true; await client?.disconnect(); await server?.stop(); client = nil; server = nil; discoveredTools = []; selectedToolNames = []; selectedSchemaTokens = 0 }
+    func disconnect() async { explicitlyDisconnected = true; await client?.disconnect(); await server?.stop(); client = nil; server = nil; httpTransport = nil; discoveredTools = []; selectedToolNames = []; selectedSchemaTokens = 0; selectedModelTools = [] }
     func reconnect() async throws { await disconnect(); explicitlyDisconnected = false; try await connectDevelopmentServer() }
-    var restoredTools: [any FoundationModels.Tool] { discoveredTools.filter { selectedToolNames.contains($0.name) } }
+    var restoredTools: [any FoundationModels.Tool] { selectedModelTools }
     func updateDevelopmentConfiguration(enabled: Bool?, autoConnect: Bool?) {
         registry.registerDevelopmentServer()
         guard var value = registry.servers.first(where: { $0.id == "development-in-memory" }) else { return }
@@ -96,4 +153,4 @@ final class MCPConnectionManager {
     }
 }
 
-enum MCPConnectionError: Error, Equatable, LocalizedError { case toolUnavailable(Set<String>), developmentServerUnavailable; var errorDescription: String? { switch self { case .toolUnavailable(let names): "Unavailable MCP tool selection: \(names.sorted().joined(separator: ", "))."; case .developmentServerUnavailable: "Development MCP server is unavailable in Release builds." } } }
+enum MCPConnectionError: Error, Equatable, LocalizedError { case toolUnavailable(Set<String>), developmentServerUnavailable, serverDisabled, unsupportedTransport, invalidEndpoint, authorizationRequired; var errorDescription: String? { switch self { case .toolUnavailable(let names): "Unavailable MCP tool selection: \(names.sorted().joined(separator: ", "))."; case .developmentServerUnavailable: "Development MCP server is unavailable in Release builds."; case .serverDisabled: "The MCP server is disabled."; case .unsupportedTransport: "This MCP transport is not supported yet."; case .invalidEndpoint: "The MCP endpoint must use HTTPS, or HTTP on loopback."; case .authorizationRequired: "MCP tool authorization is required." } } }
