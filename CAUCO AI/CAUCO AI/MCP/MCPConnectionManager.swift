@@ -40,7 +40,7 @@ final class MCPConnectionManager {
         #else
         guard !connecting else { return }; guard client == nil else { return }
         connecting = true; defer { connecting = false }; explicitlyDisconnected = false
-        registry.registerDevelopmentServer()
+        try registry.registerDevelopmentServer()
         let server = MCP.Server(name: "cauco-development-mcp", version: "1.0.0")
         await server.addTool(MCP.Tool(name: "convert_temperature", description: "Converts a temperature between Celsius and Fahrenheit.", inputSchema: ["type": "object", "properties": ["value": ["type": "number"], "source_unit": ["type": "string"], "target_unit": ["type": "string"]], "required": ["value", "source_unit", "target_unit"]])) { [weak self] args, _ in
             let start = Date(); let input = self?.json(args) ?? "{}"
@@ -133,11 +133,11 @@ final class MCPConnectionManager {
         try budget.validate(toolCount: selected.count, schemaTokens: tokens)
         selectedToolNames = names; selectedSchemaTokens = tokens
         for tool in discoveredTools { authorizationBoxes[tool.name]?.set(names.contains(tool.name)) }
-        if var configured = registry.servers.first(where: { $0.id == currentServerID }) { configured.authorizedTools = Dictionary(uniqueKeysWithValues: catalog.filter { names.contains($0.name) }.map { ($0.name, $0.schemaFingerprint) }); registry.update(configured) }
+        if var configured = registry.servers.first(where: { $0.id == currentServerID }) { configured.authorizedTools = Dictionary(uniqueKeysWithValues: catalog.filter { names.contains($0.name) }.map { ($0.name, $0.schemaFingerprint) }); try registry.update(configured) }
         let modelTools: [any FoundationModels.Tool]
-        modelTools = selected.map { bridge in
+        modelTools = try selected.map { bridge in
                 let box = authorizationBoxes[bridge.name] ?? MCPAuthorizationBox(); authorizationBoxes[bridge.name] = box; box.set(true)
-                return try! ObservableMCPTool(serverID: currentServerID, displayName: currentServerDisplayName, modelName: bridge.name, bridge: bridge, authorized: { box.isAuthorized() }, onInvocation: { [weak self] record in
+                return try ObservableMCPTool(serverID: currentServerID, displayName: currentServerDisplayName, modelName: bridge.name, bridge: bridge, authorized: { box.isAuthorized() }, onInvocation: { [weak self] record in
                     Task { @MainActor in self?.onServerInvocation?(record.tool, record.arguments, record.result, record.status, record.durationMilliseconds) }
                 })
         }

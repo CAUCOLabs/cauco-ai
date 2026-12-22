@@ -22,11 +22,29 @@ struct MCPConfigurationStore: Sendable {
     private let defaults: UserDefaults
     private let key = "mcp.configuration.v1"
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
-    func load() -> MCPConfigurationDocument {
-        guard let data = defaults.data(forKey: key), let value = try? JSONDecoder().decode(MCPConfigurationDocument.self, from: data) else { return MCPConfigurationDocument() }
-        return value
+    enum Error: Swift.Error, LocalizedError {
+        case invalidData
+        case encodingFailed(Swift.Error)
+        case writeFailed
+        var errorDescription: String? {
+            switch self {
+            case .invalidData: "Saved MCP server configuration is unreadable. Existing preferences were left untouched."
+            case .encodingFailed(let error): "MCP server configuration could not be encoded: \(error.localizedDescription)"
+            case .writeFailed: "MCP server configuration could not be written to UserDefaults."
+            }
+        }
     }
-    func save(_ document: MCPConfigurationDocument) {
-        if let data = try? JSONEncoder().encode(document) { defaults.set(data, forKey: key) }
+    func load() -> MCPConfigurationDocument { (try? loadChecked()) ?? MCPConfigurationDocument() }
+    func loadChecked() throws -> MCPConfigurationDocument {
+        guard let data = defaults.data(forKey: key) else { return MCPConfigurationDocument() }
+        do { return try JSONDecoder().decode(MCPConfigurationDocument.self, from: data) }
+        catch { throw Error.invalidData }
+    }
+    func save(_ document: MCPConfigurationDocument) throws {
+        let data: Data
+        do { data = try JSONEncoder().encode(document) }
+        catch { throw Error.encodingFailed(error) }
+        defaults.set(data, forKey: key)
+        guard defaults.data(forKey: key) == data else { throw Error.writeFailed }
     }
 }

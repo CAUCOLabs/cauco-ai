@@ -7,6 +7,23 @@ import FoundationModels
 @testable import CAUCO_AI
 
 struct CAUCO_AITests {
+    @Test func unreadableMCPConfigurationIsReported() {
+        let suite = "CAUCO-AI-invalid-mcp-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data("not-json".utf8), forKey: "mcp.configuration.v1")
+        do { _ = try MCPConfigurationStore(defaults: defaults).loadChecked(); Issue.record("Unreadable MCP configuration was accepted") }
+        catch { #expect(error.localizedDescription.contains("unreadable")) }
+    }
+
+    @Test @MainActor func unavailableServerRemainsConfiguredAfterFailedConnect() async {
+        let suite = "CAUCO-AI-unavailable-mcp-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
+        let manager = MCPServerManager(store: MCPConfigurationStore(defaults: defaults))
+        manager.add(displayName: "Offline", endpoint: "http://127.0.0.1:1/mcp")
+        let id = manager.configurations[0].id
+        try? await manager.connect(id: id)
+        #expect(manager.configurations.contains { $0.id == id })
+        #expect(manager.status[id] == "Disconnected")
+    }
+
     @Test func authorizationRevocationAndIsolationAreImmediate() {
         let alpha = MCPAuthorizationBox(); let beta = MCPAuthorizationBox(); alpha.set(true)
         #expect(alpha.isAuthorized()); #expect(!beta.isAuthorized())
@@ -18,7 +35,7 @@ struct CAUCO_AITests {
         var registry = MCPServerRegistry(store: MCPConfigurationStore(defaults: defaults))
         let server = registry.addHTTPServer(displayName: "A", endpoint: "http://127.0.0.1:38473/mcp")
         var changed = server; changed.endpoint = "http://127.0.0.1:38474/mcp"; changed.authorizedTools = ["tool": "fingerprint"]
-        registry.update(changed)
+        try! registry.update(changed)
         #expect(MCPServerRegistry(store: MCPConfigurationStore(defaults: defaults)).servers[0].authorizedTools.isEmpty)
     }
 
@@ -81,7 +98,7 @@ struct CAUCO_AITests {
         let suite = "CAUCO-AI-mcp-\(UUID().uuidString)"; let defaults = UserDefaults(suiteName: suite)!; defer { defaults.removePersistentDomain(forName: suite) }
         let store = MCPConfigurationStore(defaults: defaults)
         let server = MCPServerConfiguration(id: "stable", displayName: "Test", enabled: true, autoConnect: true, transport: .inMemory, endpoint: nil, authorizedTools: ["tool": "abc"])
-        store.save(MCPConfigurationDocument(version: 1, servers: [server]))
+        try! store.save(MCPConfigurationDocument(version: 1, servers: [server]))
         #expect(MCPConfigurationStore(defaults: defaults).load().servers == [server])
     }
 
@@ -101,12 +118,12 @@ struct CAUCO_AITests {
         let first = MCPConnectionManager(approvalPolicy: policy, store: store)
         try await first.connectDevelopmentServer()
         _ = try await first.selectTools(named: ["get_server_verification_code"])
-        var document = store.load(); document.servers[0].autoConnect = true; store.save(document)
+        var document = store.load(); document.servers[0].autoConnect = true; try! store.save(document)
         let second = MCPConnectionManager(approvalPolicy: policy, store: store)
         try await second.connectDevelopmentServer()
         #expect(second.selectedToolNames == ["get_server_verification_code"])
         #expect(second.selectedSchemaTokens > 0)
-        var changed = store.load(); changed.servers[0].authorizedTools["get_server_verification_code"] = "changed-schema"; store.save(changed)
+        var changed = store.load(); changed.servers[0].authorizedTools["get_server_verification_code"] = "changed-schema"; try! store.save(changed)
         let third = MCPConnectionManager(approvalPolicy: policy, store: store)
         try await third.connectDevelopmentServer()
         #expect(third.selectedToolNames.isEmpty)

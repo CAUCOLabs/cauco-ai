@@ -18,10 +18,10 @@ final class MCPServerManager {
     var onToolsChanged: (@MainActor ([any FoundationModels.Tool]) -> Void)?
 
     private let store: MCPConfigurationStore
-    init(store: MCPConfigurationStore = MCPConfigurationStore()) { self.store = store; configurations = store.load().servers }
-    func add(displayName: String, endpoint: String) { var registry = MCPServerRegistry(store: store); let value = registry.addHTTPServer(displayName: displayName, endpoint: endpoint); configurations = registry.servers; _ = value }
-    func update(_ configuration: MCPServerConfiguration) { var registry = MCPServerRegistry(store: store); registry.update(configuration); configurations = registry.servers }
-    func remove(id: String) async { await connections[id]?.disconnect(); connections[id] = nil; selections[id] = nil; var registry = MCPServerRegistry(store: store); registry.remove(id: id); configurations = registry.servers; onToolsChanged?(selectedTools) }
+    init(store: MCPConfigurationStore = MCPConfigurationStore()) { self.store = store; do { configurations = try store.loadChecked().servers } catch { configurations = []; errorMessage = error.localizedDescription } }
+    func add(displayName: String, endpoint: String) { do { var registry = MCPServerRegistry(store: store); let value = registry.addHTTPServer(displayName: displayName, endpoint: endpoint); try store.save(registry.document); configurations = registry.servers; _ = value; errorMessage = nil } catch { errorMessage = error.localizedDescription } }
+    func update(_ configuration: MCPServerConfiguration) { do { var registry = MCPServerRegistry(store: store); try registry.update(configuration); configurations = registry.servers; errorMessage = nil } catch { errorMessage = error.localizedDescription } }
+    func remove(id: String) async { await connections[id]?.disconnect(); connections[id] = nil; selections[id] = nil; do { var registry = MCPServerRegistry(store: store); try registry.remove(id: id); configurations = registry.servers; onToolsChanged?(selectedTools) } catch { errorMessage = error.localizedDescription } }
     func connect(id: String) async throws {
         guard let configuration = configurations.first(where: { $0.id == id }) else { return }
         let connection = connections[id] ?? MCPConnectionManager(store: store)
@@ -34,7 +34,7 @@ final class MCPServerManager {
         onToolsChanged?(selectedTools)
     }
     func disconnect(id: String) async { await connections[id]?.disconnect(); selections[id] = []; onToolsChanged?(selectedTools) }
-    func connectAutomatically() async { for configuration in configurations where configuration.enabled && configuration.autoConnect { try? await connect(id: configuration.id) } }
+    func connectAutomatically() async { for configuration in configurations where configuration.enabled && configuration.autoConnect { do { try await connect(id: configuration.id) } catch { errorMessage = "\(configuration.displayName): \(error.localizedDescription)" } } }
     func tools(for serverID: String) -> [MCPToolCatalogEntry] { connections[serverID]?.catalog ?? [] }
     func selectedNames(for serverID: String) -> Set<String> { selections[serverID] ?? [] }
     func select(serverID: String, names: Set<String>) async throws -> [any FoundationModels.Tool] {

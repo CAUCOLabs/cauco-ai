@@ -114,7 +114,7 @@ struct ContentView: View {
                     .fill(viewModel.isModelAvailable ? Color.green : Color.red)
                     .frame(width: 8, height: 8)
 
-                Text(viewModel.isModelAvailable ? "Local model ready" : "Unavailable")
+                Text(viewModel.isModelAvailable ? "Local model ready" : "Local model unavailable")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -154,9 +154,13 @@ struct ContentView: View {
             Text("How can I help you?")
                 .font(.system(size: 28, weight: .semibold))
 
-            Text("Private. Local. Intelligent.")
+            Text(viewModel.isModelAvailable
+                 ? "Private. Local. Intelligent."
+                 : "The Apple local model is unavailable. Enable and install Foundation Models in macOS Settings, then reopen CAUCO AI.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 430)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
