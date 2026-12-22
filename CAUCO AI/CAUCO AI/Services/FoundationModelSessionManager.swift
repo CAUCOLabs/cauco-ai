@@ -45,7 +45,6 @@ final class FoundationModelSessionManager {
     private var activeGenerations: Set<UUID> = []
     private var reducedSessions: Set<UUID> = []
     private var toolActivityHandler: (@MainActor (ToolExecution) -> Void)?
-    private var selectedMCPTools: [any Tool] = []
 
     init(model: SystemLanguageModel = .default, settings: AppSettings = AppSettings()) { self.model = model; self.settings = settings }
 
@@ -59,23 +58,10 @@ final class FoundationModelSessionManager {
         return registeredTools().map(\.name)
     }
     func setToolActivityHandler(_ handler: @escaping @MainActor (ToolExecution) -> Void) { toolActivityHandler = handler }
-    func setMCPTools(_ tools: [any Tool]) { selectedMCPTools = tools }
-
-    func reconfigureMCPTools(_ tools: [any Tool], for conversationID: UUID) throws {
-        guard activeGenerations.contains(conversationID) == false else { throw FoundationModelSessionManagerError.sessionBusy(conversationID) }
-        let session = try requireSession(for: conversationID)
-        selectedMCPTools = tools
-        session.transcript = session.transcript
-        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(), transcript: session.transcript)
-        #if DEBUG
-        print("[MCP DEBUG] reconstructed session \(conversationID.uuidString) with tools: \(registeredTools().map(\.name).joined(separator: ", "))")
-        #endif
-    }
-
     private func registeredTools() -> [any Tool] {
         NativeToolRegistry.tools { [weak self] expression, result in
             Task { @MainActor in self?.toolActivityHandler?(ToolExecution(tool: "calculator", expression: expression, result: result)) }
-        } + selectedMCPTools
+        }
     }
 
     func createSession(for conversationID: UUID) throws {
@@ -122,9 +108,6 @@ final class FoundationModelSessionManager {
 
     func streamResponse(for conversationID: UUID, prompt: String, onPartial: @escaping (String) -> Void) async throws {
         let session = try requireSession(for: conversationID)
-        #if DEBUG
-        print("[MCP DEBUG] pre-stream conversation \(conversationID.uuidString) registered tools: \(registeredTools().map(\.name).joined(separator: ", "))")
-        #endif
         try await reduceContextIfNeeded(for: conversationID, prompt: prompt, reservedGenerationTokens: 512)
         guard activeGenerations.insert(conversationID).inserted else {
             throw FoundationModelSessionManagerError.sessionBusy(conversationID)

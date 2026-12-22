@@ -12,16 +12,11 @@ struct ContentView: View {
     @State private var showingRename = false
     @State private var renameText = ""
     @State private var showingFileImporter = false
-    let mcpManager: MCPServerManager
-
-    init(modelContext: ModelContext, settings: AppSettings, mcpManager: MCPServerManager) {
+    init(modelContext: ModelContext, settings: AppSettings) {
         self.settings = settings
-        self.mcpManager = mcpManager
         let sessionManager = FoundationModelSessionManager(settings: settings)
         let viewModel = ChatViewModel(modelContext: modelContext, sessionManager: sessionManager)
         _viewModel = State(initialValue: viewModel)
-        mcpManager.onInvocation = { [weak viewModel] execution in viewModel?.recordMCPExecution(execution) }
-        mcpManager.onToolsChanged = { [weak viewModel] tools in viewModel?.applyMCPTools(tools) }
     }
 
     var body: some View {
@@ -38,7 +33,6 @@ struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .preferredColorScheme(settings.appearance == .system ? nil : settings.appearance == .dark ? .dark : .light)
         .frame(minWidth: 850, minHeight: 550)
-        .task { await mcpManager.connectAutomatically(); viewModel.applyMCPTools(mcpManager.selectedTools) }
         .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) {
                 if let id = conversationToDelete { viewModel.deleteConversation(id) }
@@ -188,7 +182,6 @@ struct ContentView: View {
                                         )
                                 } else {
                                     let calculatorExecutions = message.toolExecutions.filter { $0.serverName == nil }
-                                    let mcpExecutions = message.toolExecutions.filter { $0.serverName != nil }
                                     if !calculatorExecutions.isEmpty {
                                         DisclosureGroup("Calculator activity") {
                                             ForEach(calculatorExecutions) { execution in
@@ -197,18 +190,6 @@ struct ContentView: View {
                                             }
                                         }
                                         .foregroundStyle(.secondary)
-                                    }
-                                    if !mcpExecutions.isEmpty {
-                                        DisclosureGroup("MCP activity") {
-                                            ForEach(mcpExecutions) { execution in
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text("\(execution.serverName ?? "MCP") · \(execution.tool)").fontWeight(.semibold)
-                                                    Text("Arguments: \(execution.arguments ?? "{}")")
-                                                    Text("Result: \(execution.result)")
-                                                    Text("Status: \(execution.status ?? "unknown") · \(execution.durationMilliseconds ?? 0) ms")
-                                                }.font(.system(size: settings.textSize * 0.8, design: .monospaced))
-                                            }
-                                        }.foregroundStyle(.secondary)
                                     }
                                     MarkdownMessageView(
                                         content: message.content,
@@ -326,5 +307,5 @@ struct ContentView: View {
 
 #Preview {
     let container = try! ConversationPersistence.makeContainer()
-    ContentView(modelContext: container.mainContext, settings: AppSettings(), mcpManager: MCPServerManager())
+    ContentView(modelContext: container.mainContext, settings: AppSettings())
 }
