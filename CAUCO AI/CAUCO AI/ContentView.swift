@@ -281,7 +281,7 @@ struct ContentView: View {
         .padding(.horizontal, 24)
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity)
-        .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.pdf, .plainText, .json, .xml, .commaSeparatedText, .sourceCode, .html, .rtf], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.pdf, .plainText, .json, .xml, .commaSeparatedText, .sourceCode, .html, .rtf, .zip, .data], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { viewModel.addAttachments(from: urls) }
             if case .failure(let error) = result { viewModel.errorMessage = error.localizedDescription }
         }

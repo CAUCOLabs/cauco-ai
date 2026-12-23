@@ -52,4 +52,19 @@ struct ChatAttachment: Codable, Equatable, Identifiable {
     let filename: String
     let contentType: String
     let content: String
+    let archiveFilename: String?
+    let archivePath: String?
+
+    init(id: UUID, filename: String, contentType: String, content: String, archiveFilename: String? = nil, archivePath: String? = nil) {
+        self.id = id; self.filename = filename; self.contentType = contentType; self.content = content
+        self.archiveFilename = archiveFilename; self.archivePath = archivePath
+    }
+
+    enum CodingKeys: String, CodingKey { case id, filename, contentType, content, archiveFilename, archivePath }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id); filename = try c.decode(String.self, forKey: .filename)
+        contentType = try c.decode(String.self, forKey: .contentType); content = try c.decode(String.self, forKey: .content)
+        archiveFilename = try c.decodeIfPresent(String.self, forKey: .archiveFilename); archivePath = try c.decodeIfPresent(String.self, forKey: .archivePath)
+    }
 }

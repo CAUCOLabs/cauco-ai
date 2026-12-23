@@ -151,7 +151,13 @@ final class ChatViewModel {
             var extracted: [ChatAttachment] = []
             var failures: [String] = []
             for url in urls {
-                do { extracted.append(try AttachmentExtractionService().extract(url: url)) }
+                do {
+                    let ext = url.pathExtension.lowercased()
+                    if ext == "zip" || ext == "docx" || ext == "xlsx" || ext == "pptx" {
+                        let documents = try LocalArchiveService().extractDocuments(from: url)
+                        extracted.append(contentsOf: documents)
+                    } else { extracted.append(try AttachmentExtractionService().extract(url: url)) }
+                }
                 catch { failures.append(error.localizedDescription) }
             }
             pendingAttachments.append(contentsOf: extracted)

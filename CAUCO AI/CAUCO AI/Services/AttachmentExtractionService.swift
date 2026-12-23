@@ -18,6 +18,7 @@ enum AttachmentExtractionError: Error, LocalizedError, Equatable {
 struct AttachmentExtractionService {
     static let maxBytes = 2_000_000
     static let maxExtractedBytes = 2_000_000
+    static let supportedExtensions: Set<String> = ["pdf", "txt", "md", "markdown", "swift", "py", "js", "jsx", "ts", "tsx", "kt", "kts", "java", "c", "h", "cc", "cpp", "cxx", "hpp", "rs", "go", "sql", "sh", "bash", "zsh", "fish", "rb", "php", "json", "csv", "tsv", "xml", "yaml", "yml", "html", "htm", "rtf"]
     private enum Format { case pdf, text, json, csv, tsv, xml, yaml, html, rtf }
     private static let formats: [String: Format] = [
         "pdf": .pdf, "txt": .text, "md": .text, "markdown": .text,
