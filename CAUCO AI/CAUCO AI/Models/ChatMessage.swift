@@ -68,3 +68,7 @@ struct ChatAttachment: Codable, Equatable, Identifiable {
         archiveFilename = try c.decodeIfPresent(String.self, forKey: .archiveFilename); archivePath = try c.decodeIfPresent(String.self, forKey: .archivePath)
     }
 }
+
+enum AttachmentEntryStatus: String, Equatable { case extracted, skipped, failed, excluded }
+struct AttachmentGroupEntry: Identifiable, Equatable { let id = UUID(); let path: String; var status: AttachmentEntryStatus; var reason: String?; var selected: Bool; var attachmentID: UUID? }
+struct AttachmentGroup: Identifiable, Equatable { let id = UUID(); let sourceName: String; var attachments: [ChatAttachment]; var entries: [AttachmentGroupEntry] = []; var isExpanded = false }

@@ -17,6 +17,7 @@ final class ChatViewModel {
     var isGenerating = false
     var errorMessage: String?
     var pendingAttachments: [ChatAttachment] = []
+    var attachmentGroups: [AttachmentGroup] = []
     private(set) var toolActivityText: String?
     private(set) var contextUsageText: String?
     private(set) var conversations: [ConversationSummary] = []
@@ -74,7 +75,7 @@ final class ChatViewModel {
             try sessionManager.createSession(for: conversation.id)
             try sessionManager.releaseSession(for: conversationID)
             conversationID = conversation.id
-            messages = []; prompt = ""; errorMessage = nil
+            messages = []; prompt = ""; pendingAttachments = []; attachmentGroups = []; contextUsageText = nil; errorMessage = nil
             UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.selectedConversationKey)
             refreshConversationList()
         } catch { errorMessage = error.localizedDescription }
@@ -93,7 +94,7 @@ final class ChatViewModel {
             messages = try repository.fetchMessages(conversationID: id).map {
                 Self.message(from: $0)
             }
-            prompt = ""; errorMessage = nil
+            prompt = ""; pendingAttachments = []; attachmentGroups = []; contextUsageText = nil; errorMessage = nil
             UserDefaults.standard.set(id.uuidString, forKey: Self.selectedConversationKey)
             refreshConversationList()
         } catch { errorMessage = error.localizedDescription }
@@ -151,14 +152,23 @@ final class ChatViewModel {
             var extracted: [ChatAttachment] = []
             var failures: [String] = []
             for url in urls {
+                var expanded: [URL] = []
+                func expand(_ value: URL) { if let values = try? FileManager.default.contentsOfDirectory(at: value, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) { for child in values { expand(child) } } else { expanded.append(value) } }
+                expand(url)
+                let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                let start = extracted.count
+                var entries: [AttachmentGroupEntry] = []
+                for leaf in expanded {
                 do {
-                    let ext = url.pathExtension.lowercased()
+                    let ext = leaf.pathExtension.lowercased()
                     if ext == "zip" || ext == "docx" || ext == "xlsx" || ext == "pptx" {
-                        let documents = try LocalArchiveService().extractDocuments(from: url)
+                        let documents = try LocalArchiveService().extractDocuments(from: leaf)
                         extracted.append(contentsOf: documents)
-                    } else { extracted.append(try AttachmentExtractionService().extract(url: url)) }
+                        entries.append(contentsOf: documents.map { AttachmentGroupEntry(path: $0.archivePath ?? $0.filename, status: .extracted, reason: nil, selected: true, attachmentID: $0.id) })
+                    } else { let document = try AttachmentExtractionService().extract(url: leaf); extracted.append(document); entries.append(AttachmentGroupEntry(path: leaf.path, status: .extracted, reason: nil, selected: true, attachmentID: document.id)) }
+                } catch { failures.append("\(leaf.lastPathComponent): \(error.localizedDescription)"); entries.append(AttachmentGroupEntry(path: leaf.path, status: .failed, reason: error.localizedDescription, selected: false, attachmentID: nil)) }
                 }
-                catch { failures.append(error.localizedDescription) }
+                if isDirectory || url.pathExtension.lowercased() == "zip" { attachmentGroups.append(AttachmentGroup(sourceName: url.lastPathComponent, attachments: Array(extracted.dropFirst(start)), entries: entries)) }
             }
             pendingAttachments.append(contentsOf: extracted)
             if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
@@ -166,6 +176,15 @@ final class ChatViewModel {
     }
 
     func removePendingAttachment(_ id: UUID) { pendingAttachments.removeAll { $0.id == id } }
+    func removeAttachmentGroup(_ id: UUID) {
+        guard let group = attachmentGroups.first(where: { $0.id == id }) else { return }
+        let ids = Set(group.attachments.map(\.id)); pendingAttachments.removeAll { ids.contains($0.id) }; attachmentGroups.removeAll { $0.id == id }
+    }
+    func setGroupEntrySelected(_ entryID: UUID, groupID: UUID, selected: Bool) {
+        guard let groupIndex = attachmentGroups.firstIndex(where: { $0.id == groupID }), let entryIndex = attachmentGroups[groupIndex].entries.firstIndex(where: { $0.id == entryID }) else { return }
+        attachmentGroups[groupIndex].entries[entryIndex].selected = selected
+        if let attachmentID = attachmentGroups[groupIndex].entries[entryIndex].attachmentID, !selected { pendingAttachments.removeAll { $0.id == attachmentID } }
+    }
 
     private func persistAndReleaseCurrentSession() throws {
         try persistCurrentSession()
@@ -202,6 +221,7 @@ final class ChatViewModel {
         )
         let attachments = pendingAttachments
         pendingAttachments = []
+        attachmentGroups = []
 
         if messages.filter(\.isUser).count == 1 {
             let title = String(input.prefix(48))

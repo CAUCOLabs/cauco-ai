@@ -10,30 +10,37 @@ struct LocalArchiveService {
     static let maxEntries = 1_000
     static let maxExpandedBytes: UInt64 = 20_000_000
     static let maxEntryBytes: UInt64 = 5_000_000
+    static let maxDepth = 5
+    private final class Budget { var entries = 0; var bytes: UInt64 = 0; var textBytes: UInt64 = 0; func charge(_ size: UInt64, depth: Int) throws { entries += 1; guard entries <= maxEntries, depth <= maxDepth, size <= maxEntryBytes, bytes + size <= maxExpandedBytes else { throw LocalArchiveError.tooLarge }; bytes += size }; func chargeText(_ size: UInt64) throws { guard textBytes + size <= maxExpandedBytes else { throw LocalArchiveError.tooLarge }; textBytes += size } }
 
-    func extractDocuments(from url: URL) throws -> [ChatAttachment] {
+    func extractDocuments(from url: URL) throws -> [ChatAttachment] { try extractDocuments(from: url, budget: Budget(), depth: 0) }
+    private func extractDocuments(from url: URL, budget: Budget, depth: Int) throws -> [ChatAttachment] {
         let archive = try Archive(url: url, accessMode: .read)
         var result: [ChatAttachment] = []; var total: UInt64 = 0; var count = 0; var parts: [String: Data] = [:]
         for entry in archive {
-            count += 1; guard count <= Self.maxEntries else { throw LocalArchiveError.tooManyEntries }
+            count += 1; try budget.charge(entry.uncompressedSize, depth: depth)
             try validate(entry.path)
             if entry.type == .symlink { throw LocalArchiveError.symlink(entry.path) }
             guard entry.type == .file else { continue }
-            guard entry.uncompressedSize <= Self.maxEntryBytes, total + entry.uncompressedSize <= Self.maxExpandedBytes else { throw LocalArchiveError.tooLarge }
+            guard entry.uncompressedSize <= Self.maxEntryBytes else { throw LocalArchiveError.tooLarge }
             let ext = URL(fileURLWithPath: entry.path).pathExtension.lowercased()
             let archiveExt = url.pathExtension.lowercased()
             let isOffice = ["docx", "xlsx", "pptx"].contains(archiveExt)
             let officePart = isOffice && (ext == "xml" || ext == "rels" || entry.path.hasSuffix(".rels") || entry.path == "[Content_Types].xml")
-            if !officePart && !AttachmentExtractionService.supportedExtensions.contains(ext) {
-                if isOffice { continue }
-                throw LocalArchiveError.unsupportedEntry(entry.path)
-            }
+            if !officePart && !AttachmentExtractionService.supportedExtensions.contains(ext) && ext != "zip" { continue }
             var data = Data(); data.reserveCapacity(Int(entry.uncompressedSize)); _ = try archive.extract(entry, bufferSize: 64 * 1024) { chunk in data.append(chunk); if UInt64(data.count) > Self.maxEntryBytes { throw LocalArchiveError.tooLarge } }
             parts[entry.path] = data
             if isOffice { total += UInt64(data.count); continue }
+            if ext == "zip" {
+                let nested = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-nested-\(UUID().uuidString).zip")
+                try data.write(to: nested); defer { try? FileManager.default.removeItem(at: nested) }
+                result.append(contentsOf: try extractDocuments(from: nested, budget: budget, depth: depth + 1))
+                total += UInt64(data.count); continue
+            }
             let temp = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-archive-\(UUID().uuidString).\(ext)")
             try data.write(to: temp); defer { try? FileManager.default.removeItem(at: temp) }
             let extracted = try AttachmentExtractionService().extract(url: temp)
+            try budget.chargeText(UInt64(extracted.content.utf8.count))
             result.append(ChatAttachment(id: extracted.id, filename: entry.path, contentType: extracted.contentType, content: extracted.content, archiveFilename: url.lastPathComponent, archivePath: entry.path))
             total += UInt64(data.count)
         }

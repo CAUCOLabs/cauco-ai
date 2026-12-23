@@ -223,6 +223,14 @@ struct ContentView: View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 12) {
                 if !viewModel.pendingAttachments.isEmpty { attachmentLabels(viewModel.pendingAttachments, removable: true) }
+                ForEach(viewModel.attachmentGroups) { group in
+                    DisclosureGroup("\(group.sourceName) · \(group.attachments.count) documents") {
+                        HStack { Text("Document hierarchy").font(.caption).foregroundStyle(.secondary); Spacer(); Button("Remove", role: .destructive) { viewModel.removeAttachmentGroup(group.id) }.buttonStyle(.borderless) }
+                        ForEach(group.entries) { entry in
+                            HStack { Toggle(isOn: Binding(get: { entry.selected }, set: { viewModel.setGroupEntrySelected(entry.id, groupID: group.id, selected: $0) })) { Text(entry.path).lineLimit(1) }.toggleStyle(.checkbox); Spacer(); Text(entry.status.rawValue).foregroundStyle(entry.status == .failed ? .red : .secondary) }
+                        }
+                    }.font(.caption)
+                }
                 TextField(
                     "Ask anything...",
                     text: $viewModel.prompt,

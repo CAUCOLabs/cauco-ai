@@ -13,6 +13,31 @@ struct CAUCO_AITests {
         return url
     }
 
+    @Test func nestedArchiveSharesCumulativeBudget() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let inner = root.appendingPathComponent("note.txt"); try "nested".data(using: .utf8)!.write(to: inner)
+        let nested = root.appendingPathComponent("nested.zip")
+        try FileManager.default.zipItem(at: inner, to: nested)
+        let outer = root.appendingPathComponent("outer.zip")
+        try FileManager.default.zipItem(at: nested, to: outer)
+        let docs = try LocalArchiveService().extractDocuments(from: outer)
+        #expect(docs.count == 1)
+        #expect(docs.first?.content.contains("nested") == true)
+    }
+
+    @Test func oversizedRecursiveArchiveIsRejectedBySharedLimit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("large.txt")
+        try Data(repeating: 65, count: Int(LocalArchiveService.maxEntryBytes + 1)).write(to: source)
+        let url = root.appendingPathComponent("large.zip")
+        try FileManager.default.zipItem(at: source, to: url)
+        #expect(throws: LocalArchiveError.self) { _ = try LocalArchiveService().extractDocuments(from: url) }
+    }
+
     @Test func attachmentExtractionCoversLocalStructuredAndSourceFormats() throws {
         let service = AttachmentExtractionService()
         let cases = [
