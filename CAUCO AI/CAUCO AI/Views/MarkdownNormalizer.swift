@@ -3,6 +3,15 @@ import Foundation
 /// Presentation-only cleanup for a common Foundation Models formatting mistake.
 /// The stored message and model transcript are never passed through this type.
 enum MarkdownNormalizer {
+    static func normalizeInlineHTML(_ source: String) -> String {
+        var inFence = false
+        return source.components(separatedBy: .newlines).map { line in
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { inFence.toggle(); return line }
+            guard !inFence else { return line }
+            return line.replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+        }.joined(separator: "\n")
+    }
+
     static func normalize(_ source: String) -> String {
         guard source.hasPrefix("```") else { return source }
         let lines = source.components(separatedBy: .newlines)

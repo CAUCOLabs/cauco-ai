@@ -148,15 +148,14 @@ final class ChatViewModel {
     func addAttachments(from urls: [URL]) {
         guard !isGenerating else { return }
         Task { @MainActor in
-            do {
-                let extracted = try await withThrowingTaskGroup(of: ChatAttachment.self) { group -> [ChatAttachment] in
-                    for url in urls { group.addTask { try AttachmentExtractionService().extract(url: url) } }
-                    var values: [ChatAttachment] = []
-                    for try await value in group { values.append(value) }
-                    return values
-                }
-                pendingAttachments.append(contentsOf: extracted)
-            } catch { errorMessage = error.localizedDescription }
+            var extracted: [ChatAttachment] = []
+            var failures: [String] = []
+            for url in urls {
+                do { extracted.append(try AttachmentExtractionService().extract(url: url)) }
+                catch { failures.append(error.localizedDescription) }
+            }
+            pendingAttachments.append(contentsOf: extracted)
+            if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
         }
     }
 

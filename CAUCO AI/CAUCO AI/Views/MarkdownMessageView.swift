@@ -130,7 +130,8 @@ private struct MarkdownListView: View {
 }
 
 private func markdownAttributed(_ text: String) -> AttributedString {
-    (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .full))) ?? AttributedString(text)
+    let normalized = MarkdownNormalizer.normalizeInlineHTML(text)
+    return (try? AttributedString(markdown: normalized, options: .init(interpretedSyntax: .full))) ?? AttributedString(normalized)
 }
 
 private struct MarkdownTableView: View {
@@ -186,7 +187,8 @@ private struct MarkdownTableView: View {
     }
 
     private func inline(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        let normalized = MarkdownNormalizer.normalizeInlineHTML(text)
+        return (try? AttributedString(markdown: normalized, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(normalized)
     }
 }
 
