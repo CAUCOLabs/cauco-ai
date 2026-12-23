@@ -231,6 +231,9 @@ struct ContentView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
                 .lineLimit(2...8)
+                .onSubmit {
+                    viewModel.sendMessage()
+                }
 
                 HStack {
                     Button { showingFileImporter = true } label: {
