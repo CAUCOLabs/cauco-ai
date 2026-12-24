@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
+import AppKit
 
 struct ContentView: View {
     @State private var viewModel: ChatViewModel
@@ -12,6 +13,7 @@ struct ContentView: View {
     @State private var showingRename = false
     @State private var renameText = ""
     @State private var showingFileImporter = false
+    @State private var pasteMonitor: Any?
     init(modelContext: ModelContext, settings: AppSettings) {
         self.settings = settings
         let sessionManager = FoundationModelSessionManager(settings: settings)
@@ -298,6 +300,32 @@ struct ContentView: View {
             viewModel.addAttachments(from: urls)
             return true
         }
+        .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+            for provider in providers {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, _ in
+                    guard let data, let path = String(data: data, encoding: .utf8), let url = URL(string: path) else { return }
+                    Task { @MainActor in viewModel.addAttachments(from: [url]) }
+                }
+            }
+            return true
+        }
+        .onPasteCommand(of: [.image]) { _ in
+            if let image = NSPasteboard.general.readObjects(forClasses: [NSImage.self])?.first as? NSImage { viewModel.addClipboardImage(image) }
+        }
+        .onAppear {
+            guard pasteMonitor == nil else { return }
+            let model = viewModel
+            pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                guard event.modifierFlags.contains(.command), event.charactersIgnoringModifiers?.lowercased() == "v" else { return event }
+                let pasteboard = NSPasteboard.general
+                if let image = pasteboard.readObjects(forClasses: [NSImage.self])?.first as? NSImage { model.addClipboardImage(image); return nil }
+                if let url = pasteboard.readObjects(forClasses: [NSURL.self])?.first as? NSURL { model.addAttachments(from: [url as URL]); return nil }
+                return event
+            }
+        }
+        .onDisappear {
+            if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor); self.pasteMonitor = nil }
+        }
     }
 
     @ViewBuilder
@@ -305,7 +333,8 @@ struct ContentView: View {
         HStack(spacing: 6) {
             ForEach(attachments) { attachment in
                 HStack(spacing: 4) {
-                    Image(systemName: "doc.text")
+                    if let data = attachment.thumbnailData, let image = NSImage(data: data) { Image(nsImage: image).resizable().scaledToFill().frame(width: 28, height: 28).clipShape(RoundedRectangle(cornerRadius: 4)) }
+                    Image(systemName: attachment.contentType.hasPrefix("public.image") ? "photo" : "doc.text")
                     Text(attachment.filename).lineLimit(1)
                     if removable { Button { viewModel.removePendingAttachment(attachment.id) } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain) }
                 }

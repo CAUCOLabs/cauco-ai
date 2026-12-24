@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import SwiftData
 import FoundationModels
+import AppKit
 
 @MainActor
 @Observable
@@ -192,6 +193,11 @@ final class ChatViewModel {
         convertingLongPrompt = false
     }
 
+    func addClipboardImage(_ image: NSImage) {
+        guard !isGenerating, let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .png, properties: [:]) else { return }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-clipboard-\(UUID().uuidString).png")
+        do { try png.write(to: url); addAttachments(from: [url]) } catch { errorMessage = error.localizedDescription }
+    }
     func removePendingAttachment(_ id: UUID) { pendingAttachments.removeAll { $0.id == id } }
     func removeAttachmentGroup(_ id: UUID) {
         guard let group = attachmentGroups.first(where: { $0.id == id }) else { return }

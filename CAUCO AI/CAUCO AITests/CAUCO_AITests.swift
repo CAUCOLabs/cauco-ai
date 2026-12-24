@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import FoundationModels
 import ZIPFoundation
+import AppKit
 @testable import CAUCO_AI
 
 private extension Array where Element == ChatAttachment { var single: ChatAttachment? { count == 1 ? first : nil } }
@@ -11,6 +12,32 @@ struct CAUCO_AITests {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-\(UUID().uuidString)-\(name)")
         try contents.data(using: .utf8)!.write(to: url)
         return url
+    }
+
+    private func imageFixture(_ name: String, _ text: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-\(UUID().uuidString)-\(name)")
+        let image = NSImage(size: NSSize(width: 1200, height: 300)); image.lockFocus(); NSColor.white.setFill(); NSRect(x: 0, y: 0, width: 1200, height: 300).fill(); (text as NSString).draw(at: NSPoint(x: 40, y: 120), withAttributes: [.font: NSFont.systemFont(ofSize: 44), .foregroundColor: NSColor.black]); image.unlockFocus()
+        try NSBitmapImageRep(data: image.tiffRepresentation!)!.representation(using: .png, properties: [:])!.write(to: url); return url
+    }
+
+    @Test func stage427VisualEvidenceSeparatesCategoriesAndMetadata() throws {
+        let url = try imageFixture("evidence.png", "CAUCO VISION TEST")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let result = try VisualAnalysisService().analyzeImage(url: url)
+        #expect(result.evidence.contains("Format: public.png"))
+        #expect(result.evidence.contains("Dimensions: width="))
+        #expect(result.evidence.contains("OCR observations"))
+        #expect(result.evidence.contains("Classification observations (not OCR)"))
+        #expect(result.evidence.contains("Animal observations (not human/document detection)"))
+        #expect(result.evidence.contains("Human detections:"))
+        #expect(result.evidence.contains("Barcode observations:"))
+        #expect(!result.evidence.contains("Format: Not specified"))
+    }
+
+    @Test func stage427MalformedImageIsRejected() throws {
+        let url = try fixture("broken.png", "not an image")
+        defer { try? FileManager.default.removeItem(at: url) }
+        #expect(throws: AttachmentExtractionError.self) { try AttachmentExtractionService().extract(url: url) }
     }
 
     @Test func stage426IndexRetrievesBeginningMiddleEndAndPreservesSource() throws {

@@ -54,18 +54,20 @@ struct ChatAttachment: Codable, Equatable, Identifiable {
     let content: String
     let archiveFilename: String?
     let archivePath: String?
+    let thumbnailData: Data?
 
-    init(id: UUID, filename: String, contentType: String, content: String, archiveFilename: String? = nil, archivePath: String? = nil) {
+    init(id: UUID, filename: String, contentType: String, content: String, archiveFilename: String? = nil, archivePath: String? = nil, thumbnailData: Data? = nil) {
         self.id = id; self.filename = filename; self.contentType = contentType; self.content = content
-        self.archiveFilename = archiveFilename; self.archivePath = archivePath
+        self.archiveFilename = archiveFilename; self.archivePath = archivePath; self.thumbnailData = thumbnailData
     }
 
-    enum CodingKeys: String, CodingKey { case id, filename, contentType, content, archiveFilename, archivePath }
+    enum CodingKeys: String, CodingKey { case id, filename, contentType, content, archiveFilename, archivePath, thumbnailData }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id); filename = try c.decode(String.self, forKey: .filename)
         contentType = try c.decode(String.self, forKey: .contentType); content = try c.decode(String.self, forKey: .content)
         archiveFilename = try c.decodeIfPresent(String.self, forKey: .archiveFilename); archivePath = try c.decodeIfPresent(String.self, forKey: .archivePath)
+        thumbnailData = try c.decodeIfPresent(Data.self, forKey: .thumbnailData)
     }
 }
 

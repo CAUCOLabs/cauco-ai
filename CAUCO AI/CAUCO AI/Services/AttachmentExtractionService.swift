@@ -20,7 +20,7 @@ struct AttachmentExtractionService {
     // Archive entry limits remain enforced by LocalArchiveService.
     static let maxBytes = 10_000_000
     static let maxExtractedBytes = 10_000_000
-    static let supportedExtensions: Set<String> = ["pdf", "txt", "md", "markdown", "swift", "py", "js", "jsx", "ts", "tsx", "kt", "kts", "java", "c", "h", "cc", "cpp", "cxx", "hpp", "rs", "go", "sql", "sh", "bash", "zsh", "fish", "rb", "php", "json", "csv", "tsv", "xml", "yaml", "yml", "html", "htm", "rtf"]
+    static let supportedExtensions: Set<String> = ["pdf", "png", "jpg", "jpeg", "heic", "tif", "tiff", "gif", "webp", "txt", "md", "markdown", "swift", "py", "js", "jsx", "ts", "tsx", "kt", "kts", "java", "c", "h", "cc", "cpp", "cxx", "hpp", "rs", "go", "sql", "sh", "bash", "zsh", "fish", "rb", "php", "json", "csv", "tsv", "xml", "yaml", "yml", "html", "htm", "rtf"]
     private enum Format { case pdf, text, json, csv, tsv, xml, yaml, html, rtf }
     private static let formats: [String: Format] = [
         "pdf": .pdf, "txt": .text, "md": .text, "markdown": .text,
@@ -35,7 +35,12 @@ struct AttachmentExtractionService {
     func extract(url: URL) throws -> ChatAttachment {
         let scoped = url.startAccessingSecurityScopedResource(); defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let name = url.lastPathComponent
-        guard let format = Self.formats[url.pathExtension.lowercased()] else { throw AttachmentExtractionError.unsupported(name) }
+        let ext = url.pathExtension.lowercased()
+        if ["png", "jpg", "jpeg", "heic", "tif", "tiff", "gif", "webp"].contains(ext) {
+            let result = try VisualAnalysisService().analyzeImage(url: url)
+            return ChatAttachment(id: UUID(), filename: name, contentType: UTType(filenameExtension: ext)?.identifier ?? "public.image", content: result.evidence, thumbnailData: result.thumbnailData)
+        }
+        guard let format = Self.formats[ext] else { throw AttachmentExtractionError.unsupported(name) }
         if format == .pdf { return try extractPDF(url: url) }
         guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber,
               size.intValue <= Self.maxBytes else { throw AttachmentExtractionError.tooLarge(name) }
@@ -91,7 +96,7 @@ struct AttachmentExtractionService {
     }
     private func extractPDF(url: URL) throws -> ChatAttachment {
         let name = url.lastPathComponent; guard let pdf = PDFDocument(url: url) else { throw AttachmentExtractionError.unreadable(name) }; guard !pdf.isLocked else { throw AttachmentExtractionError.encrypted(name) }
-        let content = (0..<pdf.pageCount).compactMap { i -> String? in guard let text = pdf.page(at: i)?.string, !text.isEmpty else { return nil }; return "[Page \(i + 1)]\n\(text)" }.joined(separator: "\n\n")
+        let content = try VisualAnalysisService().analyzePDF(url: url)
         guard !content.isEmpty else { throw AttachmentExtractionError.empty(name) }; guard content.utf8.count <= Self.maxExtractedBytes else { throw AttachmentExtractionError.tooLarge(name) }
         return ChatAttachment(id: UUID(), filename: name, contentType: UTType.pdf.identifier, content: content)
     }
