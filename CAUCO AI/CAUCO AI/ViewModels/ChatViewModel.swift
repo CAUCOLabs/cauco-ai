@@ -20,16 +20,20 @@ final class ChatViewModel {
     var attachmentGroups: [AttachmentGroup] = []
     private(set) var toolActivityText: String?
     private(set) var contextUsageText: String?
+    private(set) var documentAnalysisProgress: DocumentAnalysisCoordinator.Progress?
     private(set) var conversations: [ConversationSummary] = []
     private let repository: ConversationRepository
     private let sessionManager: FoundationModelSessionManager
+    private let documentIndex: DocumentIndexService?
     private var generationTask: Task<Void, Never>?
+    private var convertingLongPrompt = false
     private(set) var conversationID: UUID
 
     init(modelContext: ModelContext,
          sessionManager: FoundationModelSessionManager) {
         repository = ConversationRepository(modelContext: modelContext)
         self.sessionManager = sessionManager
+        documentIndex = try? DocumentIndexService()
         do {
             let stored = try repository.fetchConversations()
             let selectedID = UserDefaults.standard.string(forKey: Self.selectedConversationKey).flatMap(UUID.init)
@@ -111,6 +115,7 @@ final class ChatViewModel {
     func deleteConversation(_ id: UUID) {
         guard !isGenerating else { return }
         do {
+            try? documentIndex?.removeConversation(id)
             if id == conversationID {
                 try persistAndReleaseCurrentSession()
                 try repository.deleteConversation(id: id)
@@ -171,8 +176,20 @@ final class ChatViewModel {
                 if isDirectory || url.pathExtension.lowercased() == "zip" { attachmentGroups.append(AttachmentGroup(sourceName: url.lastPathComponent, attachments: Array(extracted.dropFirst(start)), entries: entries)) }
             }
             pendingAttachments.append(contentsOf: extracted)
+            for attachment in extracted { try? documentIndex?.index(attachment, conversationID: conversationID) }
             if !failures.isEmpty { errorMessage = failures.joined(separator: "\n") }
         }
+    }
+
+    func convertLongPromptIfNeeded() {
+        guard !convertingLongPrompt, prompt.utf8.count > 30_000, !isGenerating else { return }
+        convertingLongPrompt = true
+        let content = prompt
+        let attachment = ChatAttachment(id: UUID(), filename: "pasted-text.txt", contentType: "public.plain-text", content: content)
+        pendingAttachments.append(attachment)
+        try? documentIndex?.index(attachment, conversationID: conversationID)
+        prompt = ""
+        convertingLongPrompt = false
     }
 
     func removePendingAttachment(_ id: UUID) { pendingAttachments.removeAll { $0.id == id } }
@@ -250,8 +267,34 @@ final class ChatViewModel {
             defer { isGenerating = false }
 
             do {
-                let attachmentPrompt = attachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
-                try await sessionManager.streamResponse(for: conversationID, prompt: input + attachmentPrompt) { partial in
+                let context = ContextBudget(contextSize: sessionManager.contextSize, reservedGenerationTokens: 512, systemTokens: 512)
+                let directAttachments = attachments.filter { DocumentAnalysisCoordinator.estimatedTokens($0.content) < context.availableConversationTokens / 2 }
+                let attachmentPrompt = directAttachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
+                let retrieved: [IndexedFragment]?
+                do {
+                    retrieved = try documentIndex?.search(input, conversationID: conversationID, limit: 64)
+                } catch {
+                    throw NSError(domain: "CAUCO AI Retrieval", code: 1, userInfo: [NSLocalizedDescriptionKey: "Document retrieval failed: \(error.localizedDescription)"])
+                }
+                let candidates = retrieved ?? []
+                var admitted = candidates
+                func assembled(_ values: [IndexedFragment]) -> String {
+                    input + attachmentPrompt + values.map(DocumentAnalysisCoordinator.sourceText).joined()
+                }
+                // Search results are already relevance-ranked. Remove only the
+                // lowest-ranked suffix until the actual SDK tokenizer fits.
+                while !admitted.isEmpty {
+                    let fits = try await sessionManager.promptFitsContext(for: conversationID, prompt: assembled(admitted))
+                    if fits { break }
+                    admitted.removeLast()
+                }
+                let finalPrompt = assembled(admitted)
+                guard try await sessionManager.promptFitsContext(for: conversationID, prompt: finalPrompt) else {
+                    throw FoundationModelSessionManagerError.promptExceedsContextLimit(
+                        try await sessionManager.contextUsage(for: conversationID).used,
+                        sessionManager.contextSize - context.reservedGenerationTokens)
+                }
+                try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt) { partial in
                     if let index = self.messages.firstIndex(
                         where: { $0.id == responseID }
                     ) {

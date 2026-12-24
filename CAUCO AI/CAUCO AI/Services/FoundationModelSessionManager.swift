@@ -122,6 +122,15 @@ final class FoundationModelSessionManager {
         return (try await model.tokenCount(for: session.transcript.history), contextSize)
     }
 
+    /// Uses Foundation Models' tokenizer and the current transcript, including
+    /// system instructions and prior tool turns, to validate the next prompt.
+    func promptFitsContext(for conversationID: UUID, prompt: String, reservedGenerationTokens: Int = 512) async throws -> Bool {
+        let session = try requireSession(for: conversationID)
+        let promptTokens = try await model.tokenCount(for: Prompt(prompt))
+        let historyTokens = try await model.tokenCount(for: session.transcript.history)
+        return promptTokens + historyTokens + reservedGenerationTokens <= contextSize
+    }
+
     private func reduceContextIfNeeded(for conversationID: UUID, prompt: String, reservedGenerationTokens: Int) async throws {
         let session = try requireSession(for: conversationID)
         let promptTokens = try await model.tokenCount(for: Prompt(prompt))

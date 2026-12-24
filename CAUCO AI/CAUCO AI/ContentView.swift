@@ -239,6 +239,7 @@ struct ContentView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 15))
                 .lineLimit(2...8)
+                .onChange(of: viewModel.prompt) { viewModel.convertLongPromptIfNeeded() }
                 .onSubmit {
                     viewModel.sendMessage()
                 }
