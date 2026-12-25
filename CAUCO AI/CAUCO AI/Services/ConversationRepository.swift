@@ -63,9 +63,9 @@ final class ConversationRepository {
         for (index, message) in messages.enumerated() {
             let attachmentData: Data?
             if message.toolExecutions.isEmpty {
-                attachmentData = try? JSONEncoder().encode(message.attachments)
+                attachmentData = try? JSONEncoder().encode(MessageMetadata(attachments: message.attachments, toolExecutions: [], artifacts: message.artifacts))
             } else {
-                attachmentData = try? JSONEncoder().encode(MessageMetadata(attachments: message.attachments, toolExecutions: message.toolExecutions))
+                attachmentData = try? JSONEncoder().encode(MessageMetadata(attachments: message.attachments, toolExecutions: message.toolExecutions, artifacts: message.artifacts))
             }
             modelContext.insert(ConversationMessage(id: message.id, conversation: conversation,
                 role: message.isUser ? "user" : "assistant", content: message.content, sortOrder: index, attachmentData: attachmentData))
@@ -78,6 +78,7 @@ final class ConversationRepository {
     private struct MessageMetadata: Codable {
         let attachments: [ChatAttachment]
         let toolExecutions: [ToolExecution]
+        let artifacts: [GeneratedArtifact]
     }
 
     func fetchTranscript(conversationID: UUID) throws -> Data? { try requireConversation(id: conversationID).transcriptData }

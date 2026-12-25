@@ -6,6 +6,7 @@ struct ChatMessage: Identifiable, Equatable {
     let isUser: Bool
     var attachments: [ChatAttachment] = []
     var toolExecutions: [ToolExecution] = []
+    var artifacts: [GeneratedArtifact] = []
 }
 
 struct ToolExecution: Codable, Equatable, Identifiable {

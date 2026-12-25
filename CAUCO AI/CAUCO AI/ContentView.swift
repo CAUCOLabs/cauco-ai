@@ -2,6 +2,7 @@ import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
 import AppKit
+import PDFKit
 
 struct ContentView: View {
     @State private var viewModel: ChatViewModel
@@ -14,6 +15,7 @@ struct ContentView: View {
     @State private var renameText = ""
     @State private var showingFileImporter = false
     @State private var pasteMonitor: Any?
+    @State private var previewArtifact: GeneratedArtifact?
     init(modelContext: ModelContext, settings: AppSettings) {
         self.settings = settings
         let sessionManager = FoundationModelSessionManager(settings: settings)
@@ -35,6 +37,7 @@ struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .preferredColorScheme(settings.appearance == .system ? nil : settings.appearance == .dark ? .dark : .light)
         .frame(minWidth: 850, minHeight: 550)
+        .sheet(item: $previewArtifact) { artifact in ArtifactPreviewView(artifact: artifact) }
         .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) {
                 if let id = conversationToDelete { viewModel.deleteConversation(id) }
@@ -197,6 +200,7 @@ struct ContentView: View {
                                         content: message.content,
                                         textSize: settings.textSize
                                     )
+                                    if !message.artifacts.isEmpty { artifactCards(message.artifacts) }
                                 }
                             }
                             .id(message.id)
@@ -219,6 +223,14 @@ struct ContentView: View {
             }
 
     }
+
+    @ViewBuilder private func artifactCards(_ artifacts: [GeneratedArtifact]) -> some View {
+        VStack(alignment: .leading, spacing: 6) { ForEach(artifacts) { artifact in
+            HStack { Image(systemName: artifact.format == "pdf" ? "doc.richtext" : artifact.format == "zip" ? "archivebox" : "doc.text"); VStack(alignment: .leading) { Text(artifact.displayFilename).font(.caption).fontWeight(.semibold); Text("\(artifact.format.uppercased()) · \(artifact.byteCount) bytes").font(.caption2).foregroundStyle(.secondary) }; Spacer(); Button("Preview") { previewArtifact = artifact }.buttonStyle(.borderless); Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: artifact.localPath)) }.buttonStyle(.borderless); Button("Save As") { saveArtifact(artifact) }.buttonStyle(.borderless) }
+            .padding(8).background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        } }
+    }
+    private func saveArtifact(_ artifact: GeneratedArtifact) { let panel = NSSavePanel(); panel.nameFieldStringValue = artifact.displayFilename; panel.canCreateDirectories = true; if panel.runModal() == .OK, let target = panel.url { try? FileManager.default.copyItem(at: URL(fileURLWithPath: artifact.localPath), to: target) } }
 
 
     private var composer: some View {
@@ -344,6 +356,33 @@ struct ContentView: View {
             }
         }
     }
+}
+
+private struct ArtifactPreviewView: View {
+    let artifact: GeneratedArtifact
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack { Text(artifact.displayFilename).font(.headline); Spacer(); Button("Done") { dismiss() } }
+                .padding()
+            Divider()
+            if artifact.format.lowercased() == "pdf" {
+                PDFArtifactView(url: URL(fileURLWithPath: artifact.localPath))
+            } else if let text = try? String(contentsOf: URL(fileURLWithPath: artifact.localPath), encoding: .utf8) {
+                ScrollView { Text(text).font(.system(.body, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding() }
+            } else {
+                ContentUnavailableView("Preview unavailable", systemImage: "doc.questionmark", description: Text("This artifact cannot be displayed as text."))
+            }
+        }
+        .frame(minWidth: 650, minHeight: 500)
+    }
+}
+
+private struct PDFArtifactView: NSViewRepresentable {
+    let url: URL
+    func makeNSView(context: Context) -> PDFView { let view = PDFView(); view.autoScales = true; view.document = PDFDocument(url: url); return view }
+    func updateNSView(_ nsView: PDFView, context: Context) { nsView.document = PDFDocument(url: url) }
 }
 
 #Preview {

@@ -50,6 +50,7 @@ final class ChatViewModel {
             messages = try repository.fetchMessages(conversationID: conversation.id).map {
                 Self.message(from: $0)
             }
+            GeneratedArtifactRegistry.shared.restoreHistorical(messages.flatMap(\.artifacts), conversationID: conversation.id)
             if let transcript = try repository.fetchTranscript(conversationID: conversation.id) {
                 try sessionManager.restoreSession(for: conversation.id, transcriptData: transcript)
             } else {
@@ -99,6 +100,7 @@ final class ChatViewModel {
             messages = try repository.fetchMessages(conversationID: id).map {
                 Self.message(from: $0)
             }
+            GeneratedArtifactRegistry.shared.restoreHistorical(messages.flatMap(\.artifacts), conversationID: id)
             prompt = ""; pendingAttachments = []; attachmentGroups = []; contextUsageText = nil; errorMessage = nil
             UserDefaults.standard.set(id.uuidString, forKey: Self.selectedConversationKey)
             refreshConversationList()
@@ -117,7 +119,9 @@ final class ChatViewModel {
         guard !isGenerating else { return }
         do {
             try? documentIndex?.removeConversation(id)
+            DocumentGenerationService.removeArtifacts(for: id)
             if id == conversationID {
+                GeneratedArtifactRegistry.shared.clear(id)
                 try persistAndReleaseCurrentSession()
                 try repository.deleteConversation(id: id)
                 let replacement = try repository.fetchConversations().first ?? repository.createConversation()
@@ -145,9 +149,20 @@ final class ChatViewModel {
     }
 
     private static func message(from stored: ConversationMessage) -> ChatMessage {
-        struct Metadata: Codable { let attachments: [ChatAttachment]; let toolExecutions: [ToolExecution] }
+        struct Metadata: Codable {
+            let attachments: [ChatAttachment]
+            let toolExecutions: [ToolExecution]
+            let artifacts: [GeneratedArtifact]
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+                toolExecutions = try container.decodeIfPresent([ToolExecution].self, forKey: .toolExecutions) ?? []
+                artifacts = try container.decodeIfPresent([GeneratedArtifact].self, forKey: .artifacts) ?? []
+            }
+            enum CodingKeys: String, CodingKey { case attachments, toolExecutions, artifacts }
+        }
         if let data = stored.attachmentData, let metadata = try? JSONDecoder().decode(Metadata.self, from: data) {
-            return ChatMessage(id: stored.id, content: stored.content, isUser: stored.role == "user", attachments: metadata.attachments, toolExecutions: metadata.toolExecutions)
+            return ChatMessage(id: stored.id, content: stored.content, isUser: stored.role == "user", attachments: metadata.attachments, toolExecutions: metadata.toolExecutions, artifacts: metadata.artifacts)
         }
         return ChatMessage(id: stored.id, content: stored.content, isUser: stored.role == "user", attachments: decodeAttachments(stored.attachmentData))
     }
@@ -269,10 +284,15 @@ final class ChatViewModel {
             self.messages[index].toolExecutions.append(activity)
             self.toolActivityText = "Calculator activity"
         }
+        sessionManager.setArtifactHandler { [weak self] artifact in
+            guard let self, let index = self.messages.firstIndex(where: { $0.id == responseID }) else { return }
+            self.messages[index].artifacts.append(artifact)
+        }
         generationTask = Task { @MainActor in
             defer { isGenerating = false }
 
             do {
+                await GeneratedArtifactRegistry.shared.beginTurn(conversationID)
                 let context = ContextBudget(contextSize: sessionManager.contextSize, reservedGenerationTokens: 512, systemTokens: 512)
                 let directAttachments = attachments.filter { DocumentAnalysisCoordinator.estimatedTokens($0.content) < context.availableConversationTokens / 2 }
                 let attachmentPrompt = directAttachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
@@ -326,7 +346,10 @@ final class ChatViewModel {
 
     private static func userFacingError(_ error: Error) -> String {
         let text = error.localizedDescription
-        return text.contains("ToolCallError") ? "The calculator could not complete that operation." : text
+        if text.contains("DocumentGenerationError") || text.contains("No existing artifacts") || text.localizedCaseInsensitiveContains("unsupported format") || text.contains("ToolCallError") || text.contains("LanguageModelSession") || text.contains("FoundationModels") || text.contains("callback") {
+            return "The requested document could not be generated. Please check the requested format and required source files."
+        }
+        return text
     }
 
     func cancelGeneration() {

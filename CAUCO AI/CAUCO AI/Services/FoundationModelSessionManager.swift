@@ -45,6 +45,7 @@ final class FoundationModelSessionManager {
     private var activeGenerations: Set<UUID> = []
     private var reducedSessions: Set<UUID> = []
     private var toolActivityHandler: (@MainActor (ToolExecution) -> Void)?
+    private var artifactHandler: (@MainActor (GeneratedArtifact) -> Void)?
 
     init(model: SystemLanguageModel = .default, settings: AppSettings = AppSettings()) { self.model = model; self.settings = settings }
 
@@ -55,13 +56,14 @@ final class FoundationModelSessionManager {
     func hasSession(for conversationID: UUID) -> Bool { sessions[conversationID] != nil }
     func registeredToolNames(for conversationID: UUID) throws -> [String] {
         _ = try requireSession(for: conversationID)
-        return registeredTools().map(\.name)
+        return registeredTools(for: conversationID).map(\.name)
     }
     func setToolActivityHandler(_ handler: @escaping @MainActor (ToolExecution) -> Void) { toolActivityHandler = handler }
-    private func registeredTools() -> [any Tool] {
-        NativeToolRegistry.tools { [weak self] expression, result in
+    func setArtifactHandler(_ handler: @escaping @MainActor (GeneratedArtifact) -> Void) { artifactHandler = handler }
+    private func registeredTools(for conversationID: UUID) -> [any Tool] {
+        NativeToolRegistry.tools(conversationID: conversationID, onCalculatorExecution: { [weak self] expression, result in
             Task { @MainActor in self?.toolActivityHandler?(ToolExecution(tool: "calculator", expression: expression, result: result)) }
-        }
+        }, onArtifact: { [weak self] artifact in Task { @MainActor in self?.artifactHandler?(artifact) } })
     }
 
     func createSession(for conversationID: UUID) throws {
@@ -69,7 +71,7 @@ final class FoundationModelSessionManager {
             throw FoundationModelSessionManagerError.sessionAlreadyExists(conversationID)
         }
         let instructions = [Self.systemInstructions, settings.languageInstruction, settings.customInstructions].filter { !$0.isEmpty }.joined(separator: "\n\n")
-        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(), instructions: instructions)
+        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(for: conversationID), instructions: instructions)
     }
 
     func restoreSession(for conversationID: UUID, transcriptData: Data) throws {
@@ -82,7 +84,7 @@ final class FoundationModelSessionManager {
         } catch {
             throw FoundationModelSessionManagerError.transcriptDecodingFailed(String(describing: error))
         }
-        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(), transcript: transcript)
+        sessions[conversationID] = LanguageModelSession(model: model, tools: registeredTools(for: conversationID), transcript: transcript)
     }
 
     func exportTranscript(for conversationID: UUID) throws -> Data {
