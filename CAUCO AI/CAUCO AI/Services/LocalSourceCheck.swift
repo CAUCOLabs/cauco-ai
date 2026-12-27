@@ -16,9 +16,8 @@ enum LocalSourceCheck {
         let paths = ["/opt/homebrew/bin", "/usr/local/bin", home.path + "/.local/bin", "/usr/bin"]
         let python = ext == "py"
         let name = python ? "python3" : "node"
-        guard let executable = paths.map({ $0 + "/" + name }).first(where: fm.isExecutableFile(atPath:)),
-              fm.isExecutableFile(atPath: "/usr/bin/sandbox-exec") else {
-            throw DocumentGenerationError.invalidSpec("Verificación no disponible: \(name) o sandbox-exec")
+        guard let executable = paths.map({ $0 + "/" + name }).first(where: fm.isExecutableFile(atPath:)) else {
+            throw DocumentGenerationError.invalidSpec("Verificación no disponible: \(name)")
         }
         let resolved = URL(fileURLWithPath: executable).resolvingSymlinksInPath()
         let framework = resolved.deletingLastPathComponent().deletingLastPathComponent()
@@ -27,14 +26,20 @@ enum LocalSourceCheck {
             return Result(diagnostic: "Remove TypeScript suppressions and fix the type errors", output: "")
         }
         let runtime = python && fm.isExecutableFile(atPath: framework.path) ? framework : resolved
-        let dir = URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(UUID().uuidString)
+        // Keep compiler workspaces inside the app container. /private/tmp is
+        // outside the App Sandbox writable scope and cannot be used as cwd by
+        // the nested validation process.
+        let cacheRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CAUCO AI/source-check", isDirectory: true)
+        try fm.createDirectory(at: cacheRoot, withIntermediateDirectories: true)
+        let dir = cacheRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: dir) }
         let file = python ? "source.py" : "source.ts"
         try Data(source.utf8).write(to: dir.appendingPathComponent(file))
         let bin = resolved.deletingLastPathComponent()
         let libraries = bin.deletingLastPathComponent().appendingPathComponent("lib")
-        func run(_ arguments: [String], compiler: URL? = nil) async throws -> Result {
+        func run(_ arguments: [String]) async throws -> Result {
             try Task.checkCancellation()
             let log = dir.appendingPathComponent(UUID().uuidString)
             try Data().write(to: log)
@@ -46,30 +51,12 @@ enum LocalSourceCheck {
             process.standardInput = FileHandle.nullDevice
             process.standardOutput = handle
             process.standardError = handle
-            let profile = """
-            (version 1)
-            (deny default)
-            (import "system.sb")
-            (deny network* file-write* process-fork process-exec)
-            (allow file-map-executable)
-            (allow process-exec (literal (param "EXE")))
-            (allow sysctl-read file-read-metadata)
-            (allow file-read* (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
-              (subpath "/opt/homebrew/Cellar") (subpath "/Library/Frameworks/Python.framework")
-              (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random")
-              (literal (param "EXE")) (subpath (param "LIB")) (subpath (param "WORK")))
-            """ + (compiler == nil ? "" : """
-
-            (allow file-read* (subpath (param "TSC")))
-            (allow file-write* (literal (param "JS")))
-            """)
-            // The shell command is constant. All paths and program arguments are positional.
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", #"ulimit -f 128 && ulimit -t 8 && exec /usr/bin/sandbox-exec "$@""#, "check",
-                                 "-D", "EXE=" + runtime.path, "-D", "LIB=" + libraries.path,
-                                 "-D", "WORK=" + dir.path, "-D", "TSC=" + (compiler?.path ?? dir.path),
-                                 "-D", "JS=" + dir.appendingPathComponent("source.js").path,
-                                 "-p", profile, runtime.path] + arguments
+            // The application already runs under App Sandbox. Do not invoke
+            // sandbox-exec here: nested sandbox_apply is rejected by macOS.
+            // Validation commands are limited to syntax/type checking below;
+            // generated source is never used as the process executable.
+            process.executableURL = URL(fileURLWithPath: runtime.path)
+            process.arguments = arguments
             try process.run()
             do {
                 for _ in 0..<200 where process.isRunning { try await Task.sleep(for: .milliseconds(50)) }
@@ -105,7 +92,7 @@ enum LocalSourceCheck {
             """#
             let analysis = try await run(["-I", "-S", "-B", "-c", lint])
             guard analysis.diagnostic.isEmpty else { return analysis }
-            return try await run(["-I", "-S", "-B", file])
+            return analysis
         }
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let candidates = [support.appendingPathComponent("CAUCO AI/toolchain/node_modules/typescript/bin/tsc")]
@@ -113,10 +100,17 @@ enum LocalSourceCheck {
         guard let tsc = candidates.first(where: { fm.isExecutableFile(atPath: $0.path) })?.resolvingSymlinksInPath() else {
             throw DocumentGenerationError.invalidSpec("No se encontró el compilador local TypeScript (tsc)")
         }
-        let compiled = try await run(["--max-old-space-size=256", tsc.path, "--strict", "--target", "ES2020",
-                                      "--module", "commonjs", "--noEmitOnError", "--skipLibCheck", "--noResolve",
-                                      "--typeRoots", "./empty", file], compiler: tsc.deletingLastPathComponent().deletingLastPathComponent())
+        let compiled = try await run([tsc.path, "--strict", "--target", "ES2020",
+                                      "--module", "commonjs", "--noEmit", "--noEmitOnError", "--skipLibCheck", "--noResolve",
+                                      "--typeRoots", "./empty", file])
         guard compiled.diagnostic.isEmpty else { return compiled }
-        return try await run(["--max-old-space-size=96", "source.js"])
+        return compiled
+    }
+
+    /// Project-generation hook. Runtime execution is intentionally unavailable
+    /// in the sandboxed application; callers still receive syntax/type results.
+    nonisolated static func checkRuntime(_ source: String, ext: String) async throws -> Result {
+        let syntax = try await check(source, ext: ext)
+        return Result(diagnostic: syntax.diagnostic, output: "")
     }
 }

@@ -16,6 +16,14 @@ struct SourceFileGenerationTool: Tool {
     var description: String { "Create one raw HTML, TXT, Python or TypeScript source file. Use sourceText only, preserve it exactly, and do not provide structured document sections or explanations." }
 
     func call(arguments: SourceFileGenerationArguments) async throws -> String {
+        do { return try await generate(arguments: arguments) } catch DocumentGenerationError.invalidSpec(let diagnostic) {
+            let format = arguments.format.lowercased()
+            guard ["py", "python", "ts", "typescript"].contains(format), await GeneratedArtifactRegistry.shared.consumeSourceValidationRetry(conversationID: conversationID, filename: arguments.filename) else { throw DocumentGenerationError.invalidSpec(diagnostic) }
+            return "Validation failed for \(arguments.filename). No artifact was created. Compiler diagnostic: \(diagnostic). Correct the source and retry the tool once."
+        }
+    }
+
+    private func generate(arguments: SourceFileGenerationArguments) async throws -> String {
         let format = arguments.format.lowercased()
         guard ["html", "txt", "py", "python", "ts", "typescript"].contains(format) else { throw DocumentGenerationError.unsupportedFormat }
         if format == "html" { try DocumentGenerationService.validateRawHTML(arguments.sourceText) }

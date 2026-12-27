@@ -37,6 +37,8 @@ struct SourceFileGenerationToolTests {
         let tool = SourceFileGenerationTool(conversationID: id, onArtifact: nil)
         do { _ = try await tool.call(arguments: .init(format: "pdf", filename: "bad.pdf", sourceText: "x")); #expect(Bool(false)) }
         catch let error as DocumentGenerationError { if case .unsupportedFormat = error { #expect(Bool(true)) } else { #expect(Bool(false)) } }
+        let feedback = try await tool.call(arguments: .init(format: "py", filename: "bad.py", sourceText: "print('one line')"))
+        #expect(feedback.contains("Validation failed")); #expect(feedback.contains("No artifact was created"))
         do { _ = try await tool.call(arguments: .init(format: "py", filename: "bad.py", sourceText: "print('one line')")); #expect(Bool(false)) }
         catch let error as DocumentGenerationError { if case .invalidSpec = error { #expect(Bool(true)) } else { #expect(Bool(false)) } }
     }

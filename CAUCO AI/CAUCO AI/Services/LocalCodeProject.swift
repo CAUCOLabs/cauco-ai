@@ -358,26 +358,26 @@ struct LocalCodeProject {
                     if !invalidSourceFormat {
                         let runner = ext == "ts" ? baseline?.typeScriptRunner ?? "" : (supplyPythonRunner ? pythonRunner : "")
                         source += runner
-                        var run = try await LocalSourceCheck.check(source, ext: ext)
+                        var run = try await LocalSourceCheck.checkRuntime(source, ext: ext)
                         if ext == "py", run.diagnostic.contains("NameError: name 'json' is not defined"),
                            source.contains("json."), !source.contains("from __future__") {
                             source = "import json\n" + source
-                            run = try await LocalSourceCheck.check(source, ext: ext)
+                            run = try await LocalSourceCheck.checkRuntime(source, ext: ext)
                         }
                         for _ in 0..<6 where ext == "py" {
                             guard let fixed = fixFieldAccess(source, diagnostic: run.diagnostic) else { break }
                             source = fixed
-                            run = try await LocalSourceCheck.check(source, ext: ext)
+                            run = try await LocalSourceCheck.checkRuntime(source, ext: ext)
                         }
                         if ext == "ts", let fixed = fixIdentifiers(source, diagnostics: run.diagnostic),
                            runner.isEmpty || fixed.hasSuffix(runner) {
                             source = fixed
-                            run = try await LocalSourceCheck.check(source, ext: ext)
+                            run = try await LocalSourceCheck.checkRuntime(source, ext: ext)
                         }
                         if ext == "ts", run.diagnostic.contains("error TS"), let repair {
                             progress("Corrigiendo errores del compilador en \(file)")
                             if let fixed = try await repair(source, run.diagnostic), runner.isEmpty || fixed.hasSuffix(runner) {
-                                let verified = try await LocalSourceCheck.check(fixed, ext: ext)
+                                let verified = try await LocalSourceCheck.checkRuntime(fixed, ext: ext)
                                 if verified.diagnostic.isEmpty {
                                     source = fixed
                                     run = verified
@@ -386,7 +386,7 @@ struct LocalCodeProject {
                         }
                         if !run.diagnostic.isEmpty { issues.append(run.diagnostic) }
                         output = run.output
-                        if sharedDemo && issues.isEmpty {
+                        if sharedDemo && issues.isEmpty && !output.isEmpty {
                             demo = Demo(output)
                             if demo == nil {
                                 issues.append("Print just one small JSON object with nonempty input and output fields containing the actual demo data and computed result.")
@@ -394,7 +394,9 @@ struct LocalCodeProject {
                                 issues.append("Demo input or computed result differs from the verified first implementation. Match the same input, field names and calculation. Actual: " + output.prefix(350))
                             }
                         }
-                        check = ext == "py" ? "Python ejecutado" : "TypeScript compilado y ejecutado"
+                        check = output.isEmpty
+                            ? (ext == "py" ? "Python syntax-checked; runtime unavailable" : "TypeScript type-checked; runtime unavailable")
+                            : (ext == "py" ? "Python ejecutado" : "TypeScript compilado y ejecutado")
                     }
                 }
                 if issues.isEmpty {

@@ -22,6 +22,12 @@ struct DocumentGenerationTool: Tool {
             Self.logger.debug("COMPLETE invocation=\(invocationID, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public)")
 #endif
             return result
+        } catch DocumentGenerationError.invalidSpec(let diagnostic) {
+            let format = arguments.format.lowercased()
+            if ["py", "python", "ts", "typescript"].contains(format), await GeneratedArtifactRegistry.shared.consumeSourceValidationRetry(conversationID: conversationID, filename: arguments.filename) {
+                return "Validation failed for \(arguments.filename). No artifact was created. Compiler diagnostic: \(diagnostic). Correct the source and retry the tool once."
+            }
+            throw DocumentGenerationError.invalidSpec(diagnostic)
         } catch {
 #if DEBUG
             Self.logger.error("FAIL invocation=\(invocationID, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) error=\(String(describing: error), privacy: .public)")

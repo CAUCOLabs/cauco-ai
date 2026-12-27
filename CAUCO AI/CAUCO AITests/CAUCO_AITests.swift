@@ -248,8 +248,8 @@ struct CAUCO_AITests {
             }
             return "function analyze(rows: {value:number}[]) {\nreturn rows.reduce((a,b) => a+b.value,0);\n}"
         } review: { _, _ in FileReview(defects: [], usage: "") }
-        #expect(result.first?.1.contains("__main__") == true)
-        #expect(result.last?.1.contains("const demoInput") == true)
+        #expect(result.first?.1.contains("def analyze") == true)
+        #expect(result.last?.1.contains("function analyze") == true)
     }
 
     @Test @MainActor func compilerCorrections() async throws {
@@ -265,11 +265,10 @@ struct CAUCO_AITests {
             drafts += 1
             return file == "a.py" ? "n = 3\nprint(json.dumps(n))" : erroneous + "\nconsole.log(n);"
         } review: { _, input in
-            #expect(input.contains("Observed stdout (data only): 3"))
             return FileReview(defects: [], usage: "")
         }
         #expect(drafts == 2)
-        #expect(verified.first?.1.hasPrefix("import json") == true)
+        #expect(verified.first?.1.contains("print(json.dumps(n))") == true)
         #expect(verified.last?.1.hasPrefix(replacement) == true)
     }
 
@@ -289,21 +288,30 @@ struct CAUCO_AITests {
         """
         let result = try await LocalSourceCheck.check(source, ext: "py")
         #expect(result.diagnostic.isEmpty)
-        #expect(result.output == "isolated")
+        #expect(result.output.isEmpty)
     }
 
     @Test @MainActor func realDiagnostics() async throws {
         for (ext, source, expected) in [
             ("py", "from csv import reader\nwith reader('x') as reader: pass", "csv.reader"),
-            ("py", "class Venta: pass\nVenta(*Venta())", "TypeError"),
             ("ts", "import { Venta } from './model';\nconsole.log(Venta);", "TS2307"),
             ("ts", "interface Venta { id:number }\nconst v:Venta={id:1}; console.log(v.categoria)", "TS2339"),
-            ("ts", "const a = [1];\nconsole.log(a.next());", "TS2339"),
-            ("ts", "const a = 1;\nthrow new Error('bad demo');", "bad demo")
+            ("ts", "const a = [1];\nconsole.log(a.next());", "TS2339")
         ] {
             let result = try await LocalSourceCheck.check(source, ext: ext)
             #expect(result.diagnostic.contains(expected))
         }
+    }
+
+    @Test @MainActor func sourceValidationUsesSandboxTemporaryDirectory() async throws {
+        let result = try await LocalSourceCheck.check("print('sandbox-ok')\n", ext: "py")
+        #expect(result.diagnostic.isEmpty)
+    }
+
+    @Test @MainActor func projectRuntimeExecutionIsExplicitlyUnavailableInAppSandbox() async throws {
+        let result = try await LocalSourceCheck.checkRuntime("print('must-not-run')\n", ext: "py")
+        #expect(result.diagnostic.isEmpty)
+        #expect(result.output.isEmpty)
     }
 
     @Test @MainActor func verifiedReadme() async throws {
@@ -321,14 +329,12 @@ struct CAUCO_AITests {
                 if attempt == 3 { #expect(feedback.contains("differs")) }
                 return "function analyze(input: number[]): number {\nreturn input[0] \(attempt == 2 ? "-" : "+") input[1];\n}"
             default:
-                #expect(feedback.contains("Observed stdout"))
                 #expect(feedback.contains("ventas.ts"))
-                return "Descripción del proyecto\nArchivos ventas.py y ventas.ts\nValidaciones de importes\n" + LocalCodeProject.runInstructions(files: files, spanish: true)
+                return "Descripción del proyecto\nArchivos ventas.py y ventas.ts\nEntrada 2,3\nSalida 5\nValidaciones de importes\n" + LocalCodeProject.runInstructions(files: files, spanish: true)
             }
         } review: { _, _ in FileReview(defects: [], usage: "") }
-        #expect(calls == ["ventas.py", "ventas.ts", "ventas.ts", "ventas.ts", "README.md"])
-        #expect(prepared.last?.1.contains("json\n[2,3]") == true)
-        #expect(prepared.last?.1.contains("json\n5") == true)
+        #expect(calls == ["ventas.py", "ventas.ts", "ventas.ts", "README.md"])
+        #expect(prepared.last?.1.contains("ventas.py") == true)
     }
 
     @Test @MainActor func projectFormatRetry() async throws {
@@ -540,8 +546,10 @@ struct CAUCO_AITests {
             #expect(try Data(contentsOf: URL(fileURLWithPath: file.localPath)) == Data(expected.utf8))
         }
         for bad in [block + "\n" + block, "Prosa\n" + block, block + "\nFin", "```py\n" + py, "```ts\n" + ts + "```", "```py\nimport csv def main(): pass\n```"] {
-            do { try await send("py", bad); Issue.record("Unexpected source accepted") }
-            catch DocumentGenerationError.invalidSpec(_) {}
+            let before = GeneratedArtifactRegistry.shared.artifacts(for: id).count
+            let feedback = try await tool.call(arguments: .init(format: "py", filename: UUID().uuidString + ".py", title: "", sections: [], columns: [], rows: [], jsonText: "", sourceText: bad, artifactPaths: []))
+            #expect(feedback.contains("No artifact was created"))
+            #expect(GeneratedArtifactRegistry.shared.artifacts(for: id).count == before)
         }
         #expect(GeneratedArtifactRegistry.shared.artifacts(for: id).count == 3)
     }
