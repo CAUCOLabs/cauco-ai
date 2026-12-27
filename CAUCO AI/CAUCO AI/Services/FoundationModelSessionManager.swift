@@ -25,6 +25,11 @@ enum FoundationModelSessionManagerError: Error, LocalizedError, Equatable {
 
 @MainActor
 final class FoundationModelSessionManager {
+    @Generable
+    struct SourceRevisionResponse: Codable, Sendable {
+        @Guide(description: "A safe filename for the revised source artifact, preserving the original extension.") var filename: String
+        @Guide(description: "The complete revised raw source. Preserve all unchanged content and functionality. Do not use Markdown fences or explanatory prose.") var sourceText: String
+    }
     struct PreparedPrompt: Equatable, Sendable {
         let conversationID: UUID
         let sessionID: UUID
@@ -49,7 +54,7 @@ final class FoundationModelSessionManager {
     - Be accurate and acknowledge uncertainty.
     - Use standard Markdown for structured responses.
     - When create_document successfully creates a source or document artifact, do not repeat or preview its contents in the chat. The artifact card is the only output needed; respond with a brief confirmation only.
-    - For Python, TypeScript, JSON, XML, Markdown, HTML, PDF, RTF, TXT, CSV or TSV file requests, send the complete content through create_document and never echo the generated file contents after the tool succeeds.
+    - For raw HTML, TXT, Python or TypeScript requests, use create_source_file with the complete sourceText and never echo the generated file contents after the tool succeeds. Use create_document for structured documents and all other formats.
     - For Python and TypeScript requests, implement every requested requirement with executable source code. Do not return a plan, summary, placeholder, or comments describing code instead of the implementation.
     - For Python and TypeScript files, put the complete implementation in sourceText with real line breaks and indentation. Never concatenate imports, declarations, statements or blocks onto one line. Do not include Markdown fences or explanatory prose in sourceText.
     - Before calling create_document for source code, mentally check syntax, declared names, types, validation, error handling and requested dependency constraints.
@@ -313,6 +318,13 @@ final class FoundationModelSessionManager {
         let admitted = try await preparedPrompt(for: conversationID, prompt: prompt, prepared: prepared)
         let options = GenerationOptions(temperature: settings.temperature, maximumResponseTokens: nil)
         for try await partial in session.streamResponse(to: admitted.prompt, options: options) { onPartial(partial.content) }
+    }
+
+    func generateSourceRevision(for conversationID: UUID, prompt: String, prepared: PreparedPrompt) async throws -> SourceRevisionResponse {
+        let session = try requireSession(for: conversationID)
+        let admitted = try await preparedPrompt(for: conversationID, prompt: prompt, prepared: prepared)
+        return try await session.respond(to: admitted.prompt, generating: SourceRevisionResponse.self,
+                                         options: GenerationOptions(maximumResponseTokens: nil, toolCallingMode: .disallowed)).content
     }
 
     /// Compacts once if needed and validates the exact session state that will be used by streamResponse.

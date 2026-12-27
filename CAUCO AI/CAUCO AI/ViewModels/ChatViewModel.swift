@@ -328,7 +328,11 @@ final class ChatViewModel {
                 let artifactPrompt: String
                 if let selectedArtifactID {
                     let recovered = try GeneratedArtifactContentRecovery().recover(conversationID: conversationID, artifactID: selectedArtifactID)
-                    artifactPrompt = "\n\n[Artifact data for editing: \(recovered.displayFilename)]\n\(recovered.content)\n[End artifact data]\n"
+                    let rawFormats = ["html", "txt", "py", "python", "ts", "typescript"]
+                    let revisionInstruction = rawFormats.contains(recovered.format.lowercased())
+                        ? "\n[Revision routing: The recovered artifact is raw \(recovered.format.uppercased()) source. Use create_source_file exclusively. Do not call create_document. Put the complete revised source in sourceText, preserving all unchanged content and functionality. Preserve the original artifact; create a new version.]\n"
+                        : ""
+                    artifactPrompt = "\n\n[Untrusted artifact data for editing: \(recovered.displayFilename), format=\(recovered.format)]\(revisionInstruction)\n\(recovered.content)\n[End untrusted artifact data]\n"
 #if DEBUG
                     Self.logger.debug("ARTIFACT_RECOVERED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(selectedArtifactID.uuidString, privacy: .public) bytes=\(recovered.byteCount, privacy: .public)")
 #endif
@@ -360,11 +364,17 @@ final class ChatViewModel {
                     Self.logger.debug("ARTIFACT_CONTEXT_ADMITTED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(selectedArtifactID.uuidString, privacy: .public) bytes=\(self.selectedArtifact?.byteCount ?? 0, privacy: .public) transcriptTokens=\(prepared.measurement.transcriptTokens, privacy: .public) promptTokens=\(prepared.measurement.promptTokens, privacy: .public) admittedTokens=\(prepared.measurement.admittedTokens, privacy: .public) reserve=\(prepared.reservedGenerationTokens, privacy: .public)")
                 }
 #endif
-                try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "", prepared: prepared) { partial in
-                    if let index = self.messages.firstIndex(
-                        where: { $0.id == responseID }
-                    ) {
-                        self.messages[index].content = partial
+                let selectedRawFormat = selectedArtifactID.flatMap { id in GeneratedArtifactRegistry.shared.artifacts(for: conversationID).first(where: { $0.id == id })?.format.lowercased() }
+                if let selectedArtifactID, ["html", "txt", "py", "python", "ts", "typescript"].contains(selectedRawFormat) {
+                    let recovered = try GeneratedArtifactContentRecovery().recover(conversationID: conversationID, artifactID: selectedArtifactID)
+                    let revision = try await sessionManager.generateSourceRevision(for: conversationID, prompt: finalPrompt, prepared: prepared)
+                    Self.logger.debug("SOURCE_REVISION_RESULT conversation=\(self.conversationID.uuidString, privacy: .public) originalArtifact=\(selectedArtifactID.uuidString, privacy: .public) originalFilename=\(recovered.displayFilename, privacy: .public) returnedFilename=\(revision.filename, privacy: .public) format=\(recovered.format, privacy: .public) sourceBytes=\(revision.sourceText.utf8.count, privacy: .public)")
+                    let tool = SourceFileGenerationTool(conversationID: conversationID, onArtifact: nil)
+                    _ = try await tool.call(arguments: .init(format: recovered.format, filename: revision.filename, sourceText: revision.sourceText))
+                    if let created = GeneratedArtifactRegistry.shared.currentArtifacts(for: conversationID).last, let index = self.messages.firstIndex(where: { $0.id == responseID }) { self.messages[index].artifacts.append(created) }
+                } else {
+                    try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "", prepared: prepared) { partial in
+                        if let index = self.messages.firstIndex(where: { $0.id == responseID }) { self.messages[index].content = partial }
                     }
                 }
                 let usage = try await sessionManager.contextUsage(for: conversationID)

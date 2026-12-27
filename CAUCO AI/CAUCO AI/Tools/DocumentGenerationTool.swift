@@ -89,6 +89,7 @@ struct DocumentGenerationTool: Tool {
         if format == "html" {
             let html = arguments.html
             let directHTML = !arguments.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if directHTML { try DocumentGenerationService.validateRawHTML(arguments.sourceText) }
             guard directHTML || (!arguments.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
                   (html?.sections.isEmpty == false || html?.cards.isEmpty == false || html?.tables.isEmpty == false || !sections.isEmpty)) else { throw DocumentGenerationError.invalidSpec("HTML content is empty") }
         }
