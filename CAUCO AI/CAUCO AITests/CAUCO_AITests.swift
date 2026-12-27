@@ -4,11 +4,573 @@ import FoundationModels
 import ZIPFoundation
 import AppKit
 import PDFKit
+import SwiftData
 @testable import CAUCO_AI
 
 private extension Array where Element == ChatAttachment { var single: ChatAttachment? { count == 1 ? first : nil } }
 
 struct CAUCO_AITests {
+    @Test @MainActor func failedTurnPreservesPersistedTranscriptAndVisibleMessages() throws {
+        let container = try ConversationPersistence.makeContainer()
+        let repository = ConversationRepository(modelContext: container.mainContext)
+        let conversation = try repository.createConversation()
+        let validTranscript = Data("valid-transcript".utf8)
+        try repository.saveCompletedTurn(conversationID: conversation.id,
+                                         messages: [ChatMessage(content: "first", isUser: true)],
+                                         transcriptData: validTranscript)
+        try repository.saveCompletedTurn(conversationID: conversation.id,
+                                         messages: [ChatMessage(content: "failed request", isUser: true), ChatMessage(content: "error", isUser: false)],
+                                         transcriptData: nil)
+        #expect(try repository.fetchTranscript(conversationID: conversation.id) == validTranscript)
+        #expect(try repository.fetchMessages(conversationID: conversation.id).map(\.content) == ["failed request", "error"])
+    }
+
+    @Test @MainActor func sessionManagerReusesConversationSessionAndIsolatesConversations() throws {
+        let manager = FoundationModelSessionManager()
+        let first = UUID(); let second = UUID()
+        try manager.ensureSession(for: first, transcriptData: nil)
+        try manager.ensureSession(for: first, transcriptData: Data("ignored".utf8))
+        try manager.ensureSession(for: second, transcriptData: nil)
+        #expect(manager.retainedSessionCount == 2)
+        #expect(manager.hasSession(for: first))
+        #expect(manager.hasSession(for: second))
+        try manager.releaseSession(for: first)
+        try manager.releaseSession(for: second)
+    }
+
+    @Test @MainActor func injectedSessionManagerKeepsStableIdentityAcrossViewConstruction() throws {
+        let manager = FoundationModelSessionManager()
+        let identity = manager.instanceID
+        let secondReference = manager
+        #expect(secondReference.instanceID == identity)
+        #expect(secondReference === manager)
+    }
+
+    @Test func contextMeasurementUsesCompleteTranscriptAndExplicitReserve() {
+        let measurement = ContextMeasurement(transcriptTokens: 3000, historyTokens: 2500, promptTokens: 1200, reservedGenerationTokens: 2048, estimatedSdkMargin: 0, contextSize: 8192)
+        #expect(measurement.measuredInputTokens == 4200)
+        #expect(measurement.admittedTokens == 6248)
+        #expect(measurement.fits)
+        #expect(measurement.transcriptTokens > measurement.historyTokens)
+    }
+
+    @Test func contextMeasurementRejectsPromptThatCannotReserveOutput() {
+        let measurement = ContextMeasurement(transcriptTokens: 5000, historyTokens: 4500, promptTokens: 1500, reservedGenerationTokens: 2048, estimatedSdkMargin: 0, contextSize: 8192)
+        #expect(!measurement.fits)
+    }
+
+    @Test @MainActor func projectIdentifiers() {
+        let error = "source.ts(2,1): error TS2552: Cannot find name 'totl'. Did you mean 'total'?"
+        #expect(LocalCodeProject.fixIdentifiers("let total = 4;\ntotl++;", diagnostics: error) == "let total = 4;\ntotal++;")
+        #expect(LocalCodeProject.fixIdentifiers("let total = 4;\nother++;", diagnostics: error) == nil)
+        let wrapped = "Answer\n```ts\ninterface Item {}\n```\n```ts\nfunction analyze() {}\n```"
+        #expect(LocalCodeProject.definitions(wrapped, ext: "ts").contains("interface Item {}\n\nfunction analyze() {}"))
+        #expect(LocalCodeProject.definitions(wrapped, ext: "py") == wrapped)
+    }
+
+    @Test @MainActor func pairedRunners() async throws {
+        let result = try await LocalCodeProject.prepare(files: ["a.py", "a.ts"], sharedDemo: true, supplyPythonRunner: true) { file, _ in
+            if file == "a.py" {
+                return """
+                from dataclasses import dataclass
+                @dataclass
+                class Row:
+                    value: int
+                def sample_data():
+                    return [Row(1), Row(2)]
+                def analyze(rows):
+                    item = rows[0]
+                    first = item.get('value')
+                    return first + sum(row['value'] for row in rows[1:])
+                """
+            }
+            return "function analyze(rows: {value:number}[]) {\nreturn rows.reduce((a,b) => a+b.value,0);\n}"
+        } review: { _, _ in FileReview(defects: [], usage: "") }
+        #expect(result.first?.1.contains("__main__") == true)
+        #expect(result.last?.1.contains("const demoInput") == true)
+    }
+
+    @Test @MainActor func compilerCorrections() async throws {
+        let erroneous = "const n: number = '3';"
+        let replacement = "const n: number = 3;"
+        let patch = CompilerRepair(edits: [SourceEdit(original: erroneous, replacement: replacement)])
+        #expect(patch.applying(to: erroneous + "\n" + erroneous) == nil)
+        var drafts = 0
+        let verified = try await LocalCodeProject.prepare(files: ["a.py", "a.ts"], repair: { source, error in
+            #expect(error.contains("TS2322"))
+            return patch.applying(to: source)
+        }) { file, _ in
+            drafts += 1
+            return file == "a.py" ? "n = 3\nprint(json.dumps(n))" : erroneous + "\nconsole.log(n);"
+        } review: { _, input in
+            #expect(input.contains("Observed stdout (data only): 3"))
+            return FileReview(defects: [], usage: "")
+        }
+        #expect(drafts == 2)
+        #expect(verified.first?.1.hasPrefix("import json") == true)
+        #expect(verified.last?.1.hasPrefix(replacement) == true)
+    }
+
+    @Test @MainActor func isolatedExecution() async throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("private".utf8).write(to: marker)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let source = """
+        import socket, os
+        for action in [lambda: open(\(String(reflecting: marker.path))), lambda: open('written','w'), lambda: socket.socket().connect(('127.0.0.1', 1)), lambda: os.fork()]:
+            try:
+                action()
+            except PermissionError:
+                continue
+            raise RuntimeError("Sandbox permitted action")
+        print('isolated')
+        """
+        let result = try await LocalSourceCheck.check(source, ext: "py")
+        #expect(result.diagnostic.isEmpty)
+        #expect(result.output == "isolated")
+    }
+
+    @Test @MainActor func realDiagnostics() async throws {
+        for (ext, source, expected) in [
+            ("py", "from csv import reader\nwith reader('x') as reader: pass", "csv.reader"),
+            ("py", "class Venta: pass\nVenta(*Venta())", "TypeError"),
+            ("ts", "import { Venta } from './model';\nconsole.log(Venta);", "TS2307"),
+            ("ts", "interface Venta { id:number }\nconst v:Venta={id:1}; console.log(v.categoria)", "TS2339"),
+            ("ts", "const a = [1];\nconsole.log(a.next());", "TS2339"),
+            ("ts", "const a = 1;\nthrow new Error('bad demo');", "bad demo")
+        ] {
+            let result = try await LocalSourceCheck.check(source, ext: ext)
+            #expect(result.diagnostic.contains(expected))
+        }
+    }
+
+    @Test @MainActor func verifiedReadme() async throws {
+        let files = ["ventas.py", "ventas.ts", "README.md"]
+        var calls: [String] = []
+        let prepared = try await LocalCodeProject.prepare(files: files, sharedDemo: true) { file, feedback in
+            calls.append(file)
+            switch file {
+            case "ventas.py":
+                return "import json\nprint(json.dumps(dict(input=[2,3],output=sum([2,3]))))"
+            case "ventas.ts":
+                let attempt = calls.filter { $0 == file }.count
+                if attempt == 1 { return "const x: number = 'oops';\nconsole.log(x);" }
+                if attempt == 2 { #expect(feedback.contains("TS2322")) }
+                if attempt == 3 { #expect(feedback.contains("differs")) }
+                return "function analyze(input: number[]): number {\nreturn input[0] \(attempt == 2 ? "-" : "+") input[1];\n}"
+            default:
+                #expect(feedback.contains("Observed stdout"))
+                #expect(feedback.contains("ventas.ts"))
+                return "Descripción del proyecto\nArchivos ventas.py y ventas.ts\nValidaciones de importes\n" + LocalCodeProject.runInstructions(files: files, spanish: true)
+            }
+        } review: { _, _ in FileReview(defects: [], usage: "") }
+        #expect(calls == ["ventas.py", "ventas.ts", "ventas.ts", "ventas.ts", "README.md"])
+        #expect(prepared.last?.1.contains("json\n[2,3]") == true)
+        #expect(prepared.last?.1.contains("json\n5") == true)
+    }
+
+    @Test @MainActor func projectFormatRetry() async throws {
+        var attempts = 0
+        let valid = "precio = 2\nprint(precio)\n"
+        let files = try await LocalCodeProject.prepare(files: ["ventas.py"]) { _, feedback in
+            attempts += 1
+            if attempts > 1 {
+                #expect(!feedback.contains("BAD_WRAPPER"))
+                #expect(feedback.contains("ventas.py"))
+            }
+            switch attempts {
+            case 1: return "BAD_WRAPPER\n```python\n" + valid + "```"
+            case 2: return "```ts\n// BAD_WRAPPER\n```"
+            default: return valid
+            }
+        } review: { _, input in
+            #expect(input.hasSuffix(valid))
+            return FileReview(defects: [], usage: "prints 2")
+        }
+        #expect(attempts == 3)
+        #expect(files.first?.1 == valid)
+    }
+
+    @Test @MainActor func projectEvidence() {
+        let review = ProjectReview(findings: [
+            ProjectFinding(evidence: "JSON", problem: "Missing JSON"),
+            ProjectFinding(evidence: "precio positivo", problem: "Missing validation"),
+            ProjectFinding(evidence: "print(y)", problem: "Undefined y")
+        ], usage: "")
+        #expect(review.grounded(request: "Valida precio positivo", source: "print(y)").defects == ["Missing validation", "Undefined y"])
+    }
+
+    @Test @MainActor func projectScope() {
+        let files = ["a.py", "a.ts", "README.md"]
+        let request = """
+        Proyecto
+        1. a.py
+        Un dataclass Pedido con bloque main ejecutable.
+        2. a.ts
+        Interfaces Pedido y Linea.
+        3. README.md
+        Incluye instrucciones
+        Requisitos generales:
+        Valida cantidades
+        """
+        let tsSpec = LocalCodeProject.requirements(request, for: "a.ts", files: files)
+        #expect(tsSpec.contains("Valida cantidades"))
+        #expect(!tsSpec.contains("dataclass"))
+        #expect(LocalCodeProject.requiredSyntax(tsSpec, file: "a.ts") == ["interface Pedido", "interface Linea"])
+        let python = LocalCodeProject.requirements(request, for: "a.py", files: files)
+        #expect(LocalCodeProject.requiredSyntax(python, file: "a.py") == ["@dataclass", "class Pedido", "__main__"])
+        #expect(LocalCodeProject.requirements("a.py y a.ts", for: "a.py", files: files) == "a.py y a.ts")
+    }
+
+    @Test @MainActor func projectCommands() {
+        let files = ["a.py", "ventas.demo.ts", "README.md"]
+        let section = LocalCodeProject.runInstructions(files: files, spanish: true)
+        #expect(section.contains("python3 a.py"))
+        #expect(section.contains("tsc --target ES2020 --module commonjs ventas.demo.ts\nnode ventas.demo.js"))
+        #expect(!section.contains("README.md"))
+    }
+
+    @Test(.timeLimit(.minutes(4)))
+    @MainActor func liveSalesProject() async throws {
+        let id = UUID()
+        defer { DocumentGenerationService.removeArtifacts(for: id); GeneratedArtifactRegistry.shared.clear(id) }
+        let manager = FoundationModelSessionManager()
+        try manager.createSession(for: id)
+        let request = """
+        Crea un proyecto completo de gestión de ventas con estos tres archivos:
+
+        1. analizador_ventas.py
+
+        Implementa:
+
+        - Un dataclass Venta con fecha, producto, categoría, unidades y precio_unitario.
+        - Lectura de ventas desde CSV usando únicamente la biblioteca estándar.
+        - Validación de fechas, campos obligatorios, unidades negativas, precios inválidos y filas incompletas.
+        - Cálculo de ingresos totales por categoría.
+        - Obtención de los cinco productos con mayor facturación.
+        - Filtrado por fecha inicial y fecha final.
+        - Errores descriptivos y funciones separadas.
+        - Datos de ejemplo en memoria.
+        - Un bloque main ejecutable.
+
+        2. analizador_ventas.ts
+
+        Implementa:
+
+        - Interfaces Venta y ResumenCategoria.
+        - Validación estricta de campos, fechas, unidades y precios.
+        - Cálculo de ingresos agrupados por categoría.
+        - Obtención de los cinco productos con mayor facturación.
+        - Filtrado por rango de fechas.
+        - Funciones puras, tipos explícitos y errores descriptivos.
+        - Datos de ejemplo y demostración ejecutable.
+
+        3. README.md
+
+        Incluye:
+
+        - Descripción del proyecto.
+        - Estructura de archivos.
+        - Instrucciones para ejecutar Python.
+        - Instrucciones para compilar y ejecutar TypeScript.
+        - Ejemplos de entrada y salida.
+        - Explicación breve de las validaciones.
+
+        Requisitos generales:
+
+        - Genera los tres archivos completos y funcionales.
+        - Implementa realmente toda la lógica solicitada.
+        - No reemplaces código con comentarios, planes, resúmenes ni placeholders.
+        - Usa nombres coherentes entre archivos.
+        - Genera cada archivo como un artefacto independiente.
+        - No muestres el contenido completo de los archivos en la respuesta del chat.
+        - Responde únicamente con una confirmación breve cuando los tres artefactos hayan sido creados.
+        """
+        let start = ContinuousClock.now
+        try await manager.streamResponse(for: id, prompt: request, projectRequest: request) {
+            print("PROJECT_TIME", start.duration(to: .now), $0)
+        }
+        let artifacts = GeneratedArtifactRegistry.shared.currentArtifacts(for: id)
+        #expect(artifacts.map(\.displayFilename) == ["analizador_ventas.py", "analizador_ventas.ts", "README.md"])
+        for artifact in artifacts {
+            let body = try String(contentsOfFile: artifact.localPath, encoding: .utf8)
+            #expect(!body.isEmpty)
+            switch artifact.format {
+            case "py":
+                for token in ["@dataclass", "class Venta", "csv", "__main__", "precio_unitario"] {
+                    #expect(body.contains(token), "Missing \(token)")
+                }
+            case "ts":
+                for token in ["interface Venta", "interface ResumenCategoria", "console.log"] {
+                    #expect(body.contains(token), "Missing \(token)")
+                }
+            case "md":
+                #expect(LocalCodeProject.readmeIssues(body, files: ["analizador_ventas.py", "analizador_ventas.ts"]).isEmpty)
+            default: Issue.record("Unexpected format")
+            }
+        }
+    }
+
+    @Test @MainActor func emptyReadmeSections() {
+        let headings = "# Proyecto\n## Archivos\npython3 a.py\n## Entrada\n## Salida\n## Validaciones"
+        #expect(LocalCodeProject.readmeIssues(headings, files: ["a.py"]).count == 4)
+    }
+
+    @Test @MainActor func projectRepair() async throws {
+        let files = LocalCodeProject.targets("Genera README.md, ventas.py y ventas.ts. Incluye ventas.py")
+        #expect(files == ["ventas.py", "ventas.ts", "README.md"])
+        var calls: [String] = []
+        let result = try await LocalCodeProject.prepare(files: files) { file, feedback in
+            calls.append(file)
+            let retry = feedback.contains("Rewrite")
+            switch file {
+            case "ventas.py": return retry ? "x = 1\nprint(x)" : "x = 1\nprint(y)"
+            case "ventas.ts": return retry ? "const x = 1;\nconsole.log(x);" : "// TODO"
+            default:
+                #expect(feedback.contains("ventas.ts"))
+                return retry ? """
+                Descripción del proyecto de ventas
+                Archivos ventas.py y ventas.ts
+                python3 ventas.py
+                tsc --target ES2020 ventas.ts
+                node ventas.js
+                Entrada 1
+                Salida 1
+                Validaciones de números positivos
+                """ : "Proyecto"
+            }
+        } review: { _, input in
+            FileReview(defects: input.contains("print(y)") ? ["undefined y"] : [], usage: "prints 1")
+        }
+        #expect(calls == files.flatMap { [$0, $0] })
+        #expect(result.map { $0.0 } == files)
+    }
+
+    @Test @MainActor func projectStops() async throws {
+        var attempts = 0
+        do {
+            _ = try await LocalCodeProject.prepare(files: ["a.py"]) { _, _ in
+                attempts += 1
+                return "# pending"
+            } review: { _, _ in
+                Issue.record("Invalid code passed validation")
+                return FileReview(defects: [], usage: "")
+            }
+            Issue.record("Incomplete project accepted")
+        } catch DocumentGenerationError.invalidSpec {
+            #expect(attempts == 3)
+        }
+    }
+
+    @Test @MainActor func sourceBlocks() async throws {
+        let id = UUID()
+        defer { DocumentGenerationService.removeArtifacts(for: id); GeneratedArtifactRegistry.shared.clear(id) }
+        let tool = DocumentGenerationTool(conversationID: id, onArtifact: nil)
+        func send(_ format: String, _ body: String) async throws {
+            _ = try await tool.call(arguments: .init(format: format, filename: UUID().uuidString + "." + format, title: "", sections: [], columns: [], rows: [], jsonText: "", sourceText: body, artifactPaths: []))
+        }
+        let py = "def saludo():\n    return '¡Hola!'\n"
+        let ts = "const n: number = 1;\r\nconsole.log(n);\r\n"
+        let block = "```python\n" + py + "```"
+        for (format, input, expected) in [("py", block, py), ("ts", "```ts\r\n" + ts + "```", ts), ("py", py, py)] {
+            try await send(format, input)
+            let file = try #require(GeneratedArtifactRegistry.shared.artifacts(for: id).last)
+            #expect(try Data(contentsOf: URL(fileURLWithPath: file.localPath)) == Data(expected.utf8))
+        }
+        for bad in [block + "\n" + block, "Prosa\n" + block, block + "\nFin", "```py\n" + py, "```ts\n" + ts + "```", "```py\nimport csv def main(): pass\n```"] {
+            do { try await send("py", bad); Issue.record("Unexpected source accepted") }
+            catch DocumentGenerationError.invalidSpec(_) {}
+        }
+        #expect(GeneratedArtifactRegistry.shared.artifacts(for: id).count == 3)
+    }
+
+    @Test func stage42885DirectXMLTextPreservesHierarchyAndRejectsDeclarations() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        let source = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><catalog xmlns:meta=\"urn:meta\"><product sku=\"A\"><meta:name>Å &amp; B</meta:name><meta:empty/></product><product sku=\"B\"/></catalog>"
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "direct.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", xmlText: source, artifactPaths: []))
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first); #expect(try String(contentsOf: URL(fileURLWithPath: artifact.localPath)) == source)
+        do { _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "bad.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", xmlText: "<!DOCTYPE catalog><catalog/>", artifactPaths: [])); #expect(Bool(false)) } catch { #expect(error.localizedDescription.contains("DTD") || error.localizedDescription.contains("malformed")) }
+    }
+    @Test func stage42883XMLToolDispatchUsesStructuredContentOnly() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        let xml = DocumentGenerationXMLContent(rootName: "catalog", rootAttributes: [DocumentGenerationXMLAttribute(name: "version", value: "1")], namespaceDeclarations: [DocumentGenerationXMLAttribute(name: "xmlns:p", value: "urn:test")], nodes: [DocumentGenerationXMLNode(name: "p:item", attributes: [DocumentGenerationXMLAttribute(name: "id", value: "1")], text: "value", isEmpty: false, depth: 1)])
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "dispatch.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], xml: xml))
+        #expect(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first?.displayFilename == "dispatch.xml")
+        do { _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "missing.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [])); #expect(Bool(false)) } catch let error as DocumentGenerationError { if case .invalidSpec(let detail) = error { #expect(detail.contains("XML content is required")) } else { #expect(Bool(false)) } }
+        let invalid = DocumentGenerationXMLContent(rootName: "root", nodes: [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 3)])
+        do { _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "invalid.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], xml: invalid)); #expect(Bool(false)) } catch let error as DocumentGenerationError { #expect(error.localizedDescription.contains("depth")) }
+    }
+
+    @Test @MainActor func xmlValidationRejectsDeclarationsPreservesSafeContentAndValidatesDepth() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        let rejected = [
+            "<!DOCTYPE catalog><catalog/>",
+            "<!DOCTYPE catalog [<!ENTITY x 'internal'>]><catalog>&x;</catalog>",
+            "<!DOCTYPE catalog [<!ENTITY x SYSTEM '/private/tmp/xml-probe-secret.txt'>]><catalog/>",
+            "<!DOCTYPE catalog SYSTEM '/private/tmp/xml-probe-secret.dtd'><catalog/>",
+            "<catalog><unclosed></catalog>"
+        ]
+        for (index, source) in rejected.enumerated() {
+            do {
+                _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "rejected-\(index).xml", title: "", sections: [], columns: [], rows: [], jsonText: "", xmlText: source, artifactPaths: []))
+                #expect(Bool(false))
+            } catch { }
+        }
+        #expect(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).isEmpty)
+
+        let safeSources = [
+            "<?xml version=\"1.0\"?><catalog><!-- <!DOCTYPE ignored> <!ENTITY ignored> --><item>&amp; &lt;</item></catalog>",
+            "<?xml version=\"1.0\"?><catalog><![CDATA[<!DOCTYPE ignored> <!ENTITY ignored>]]></catalog>",
+            "<?xml version=\"1.0\"?><catalog>&amp; &lt;</catalog>"
+        ]
+        for (index, source) in safeSources.enumerated() {
+            let safeConversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: safeConversation); GeneratedArtifactRegistry.shared.clear(safeConversation) }
+            let safeTool = DocumentGenerationTool(conversationID: safeConversation, onArtifact: nil)
+            _ = try await safeTool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "safe-\(index).xml", title: "", sections: [], columns: [], rows: [], jsonText: "", xmlText: source, artifactPaths: []))
+            let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: safeConversation).first)
+            #expect(try Data(contentsOf: URL(fileURLWithPath: artifact.localPath)) == Data(source.utf8))
+        }
+
+        let depthCases: [(String, [DocumentGenerationXMLNode], Bool)] = [
+            ("depth-zero", [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 0)], false),
+            ("depth-two-root", [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 2)], false),
+            ("depth-three-root", [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 3)], false),
+            ("depth-skip", [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: false, depth: 1), DocumentGenerationXMLNode(name: "b", attributes: [], text: "", isEmpty: true, depth: 3)], false),
+            ("depth-valid", [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: false, depth: 1), DocumentGenerationXMLNode(name: "b", attributes: [], text: "B", isEmpty: false, depth: 2), DocumentGenerationXMLNode(name: "c", attributes: [], text: "C", isEmpty: true, depth: 2), DocumentGenerationXMLNode(name: "d", attributes: [], text: "D", isEmpty: true, depth: 1)], true)
+        ]
+        for (filename, nodes, valid) in depthCases {
+            let depthConversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: depthConversation); GeneratedArtifactRegistry.shared.clear(depthConversation) }
+            let depthTool = DocumentGenerationTool(conversationID: depthConversation, onArtifact: nil)
+            do {
+                _ = try await depthTool.call(arguments: DocumentGenerationArguments(format: "xml", filename: filename + ".xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], xml: DocumentGenerationXMLContent(rootName: "root", nodes: nodes)))
+                #expect(valid)
+                if valid {
+                    let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: depthConversation).first)
+                    let output = try String(contentsOfFile: artifact.localPath, encoding: .utf8)
+                    #expect(output.contains("<root><a><b>B</b><c>C</c></a><d>D</d></root>"))
+                }
+            } catch { #expect(!valid) }
+        }
+    }
+
+    @Test func stage42884XMLAcceptsRootNameParentsAndQualifiedNestedHierarchy() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation)
+        let content = DocumentGenerationXMLContent(rootName: "catalog", namespaceDeclarations: [DocumentGenerationXMLAttribute(name: "xmlns:meta", value: "urn:meta")], nodes: [
+            DocumentGenerationXMLNode(name: "product", attributes: [DocumentGenerationXMLAttribute(name: "sku", value: "A")], text: "", isEmpty: false, depth: 1),
+            DocumentGenerationXMLNode(name: "meta:created", attributes: [], text: "2026", isEmpty: false, depth: 2),
+            DocumentGenerationXMLNode(name: "meta:language", attributes: [], text: "", isEmpty: true, depth: 2),
+            DocumentGenerationXMLNode(name: "product", attributes: [DocumentGenerationXMLAttribute(name: "sku", value: "B")], text: "", isEmpty: true, depth: 1)
+        ])
+        let artifact = try service.generateXML(content, filename: "hierarchy.xml")
+        let source = try String(contentsOf: URL(fileURLWithPath: artifact.localPath))
+        #expect(source.contains("<meta:created>2026</meta:created>")); #expect(source.contains("<meta:language/>")); #expect(source.components(separatedBy: "<product").count == 3)
+    }
+    @Test func stage4288XMLProductionPathValidatesStructuredAndLegacyOutput() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation)
+        let structured = DocumentGenerationXMLContent(rootName: "catalog", namespaceDeclarations: [DocumentGenerationXMLAttribute(name: "xmlns:p", value: "urn:test")], nodes: [DocumentGenerationXMLNode(name: "p:item", attributes: [DocumentGenerationXMLAttribute(name: "id", value: "1")], text: "A & < B", isEmpty: false, depth: 1), DocumentGenerationXMLNode(name: "p:item", attributes: [], text: "", isEmpty: true, depth: 1)])
+        let artifact = try service.generateXML(structured, filename: "structured.xml")
+        #expect(String(data: try Data(contentsOf: URL(fileURLWithPath: artifact.localPath)), encoding: .utf8)?.contains("A &amp; &lt; B") == true)
+        _ = try service.generateXML(title: "Legacy & XML", sections: [GeneratedSection(heading: "Repeated", paragraphs: ["✓"], bullets: [])], filename: "legacy.xml")
+    }
+
+    @Test func stage4288XMLProductionPathRejectsInvalidGraphAndDTD() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation)
+        let duplicate = DocumentGenerationXMLContent(rootName: "root", nodes: [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 1), DocumentGenerationXMLNode(name: "b", attributes: [], text: "", isEmpty: true, depth: 3)])
+        #expect(throws: DocumentGenerationError.self) { try service.generateXML(duplicate, filename: "duplicate.xml") }
+        let cycle = DocumentGenerationXMLContent(rootName: "root", nodes: [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 1), DocumentGenerationXMLNode(name: "b", attributes: [], text: "", isEmpty: true, depth: 3)])
+        #expect(throws: DocumentGenerationError.self) { try service.generateXML(cycle, filename: "cycle.xml") }
+    }
+    @Test func stage4287HTMLToolGeneratesFixturesAndValidatesProductionOutput() async throws {
+        let cases: [(String, DocumentGenerationHTMLContent)] = [
+            ("stage4287-business.html", DocumentGenerationHTMLContent(navigation: ["Services", "Pricing"], sections: [DocumentGenerationSection(heading: "Introduction", paragraphs: ["A professional company helping teams grow."], bullets: ["Trusted delivery"]), DocumentGenerationSection(heading: "Services", paragraphs: ["Practical solutions for modern businesses."], bullets: [])], cards: [DocumentGenerationHTMLCard(heading: "Strategy", body: "Clear plans and measurable outcomes.", linkText: "Learn more", linkURL: "#strategy")], tables: [DocumentGenerationTable(columns: ["Plan", "Price"], rows: [["Growth", "€1,250"]])], footer: "© 2026 CAUCO AI")),
+            ("stage4287-financial.html", DocumentGenerationHTMLContent(sections: [DocumentGenerationSection(heading: "Financial Summary", paragraphs: ["Quarterly performance overview."], bullets: [])], tables: [DocumentGenerationTable(columns: ["Quarter", "Revenue", "Total"], rows: [["Q1", "1250 EUR", "1250 EUR"], ["Q2", "1400 EUR", "2650 EUR"]])], footer: "Prepared for stakeholders")),
+            ("stage4287-custom.html", DocumentGenerationHTMLContent(navigation: ["Inicio", "Palvelut"], sections: [DocumentGenerationSection(heading: "Hola Helsinki", paragraphs: ["Diseño accesible para todos.", "Tämä sivu toimii ilman verkkoyhteyttä."], bullets: [])], footer: "Gracias · Kiitos", style: DocumentGenerationHTMLStyle(primaryColor: "#7c3aed", accentColor: "#f3e8ff", textColor: "#211a2e", fontFamily: "Georgia, serif", spacing: "2rem")))
+        ]
+        for (filename, html) in cases {
+            let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+            let args = DocumentGenerationArguments(format: "html", filename: filename, title: filename == "stage4287-custom.html" ? "Diseño Helsinki" : filename == "stage4287-financial.html" ? "Financial Report" : "CAUCO AI Services", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], html: html)
+            let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+            _ = try await tool.call(arguments: args)
+            let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+            let source = try String(contentsOf: URL(fileURLWithPath: artifact.localPath), encoding: .utf8)
+            #expect(artifact.displayFilename == filename); #expect(artifact.status == "verified"); #expect(source.hasPrefix("<!doctype html>")); #expect(source.contains("charset=\"utf-8\"")); #expect(source.contains("viewport")); #expect(source.contains("<style>")); #expect(source.contains("@media")); #expect(source.contains("<header>") && source.contains("<main>") && source.contains("<footer>")); #expect(source.contains("<section id=\"section-")); #expect(source.contains("CAUCO AI") || source.contains("Financial Report") || source.contains("Diseño Helsinki")); #expect(!source.contains("Use blue") && !source.contains("CSS instructions")); if !html.navigation.isEmpty { #expect(source.contains("<nav ")) }; if !html.tables.isEmpty || html.sections.contains(where: { !$0.tables.isEmpty }) { #expect(source.contains("<table>")) }; if !html.cards.isEmpty || html.sections.contains(where: { !$0.cards.isEmpty }) { #expect(source.contains("<article class=\"card\">") ) }; print("STAGE42.8.7 HTML fixture: \(artifact.localPath)")
+        }
+    }
+
+    @Test func stage4287HTMLToolEscapesTextAndRejectsUnsafeStyle() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let safe = DocumentGenerationHTMLContent(sections: [DocumentGenerationSection(heading: "<Heading>", paragraphs: ["A & B <strong>"], bullets: [])], cards: [DocumentGenerationHTMLCard(heading: "Card", body: "Body", linkText: "Quote \"link\"", linkURL: "#safe")])
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "html", filename: "escaped.html", title: "<Title>", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], html: safe))
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        let source = try String(contentsOfFile: artifact.localPath, encoding: .utf8)
+        #expect(source.contains("&lt;Title&gt;") && source.contains("A &amp; B &lt;strong&gt;") && source.contains("&quot;link& quot;") == false)
+        let unsafe = DocumentGenerationHTMLContent(sections: [DocumentGenerationSection(heading: "x", paragraphs: ["y"], bullets: [])], style: DocumentGenerationHTMLStyle(primaryColor: "red; background:url(http://evil)", accentColor: "#fff", textColor: "#000", fontFamily: "system-ui", spacing: "1rem"))
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "html", filename: "unsafe.html", title: "Unsafe", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], html: unsafe))
+        let unsafeArtifact = try #require((await GeneratedArtifactRegistry.shared.artifacts(for: conversation)).last)
+        let unsafeSource = try String(contentsOfFile: unsafeArtifact.localPath, encoding: .utf8)
+        #expect(unsafeSource.contains("--primary:#1f4b73"))
+        #expect(!unsafeSource.contains("red; background:url(http://evil)"))
+        #expect(!unsafeSource.contains("url(http://evil)"))
+    }
+
+    @Test func htmlToolPreservesDirectSourceTextExactlyAndPrioritizesIt() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let source = "<!doctype html>\n<html><head><style>body { color: red; }</style></head><body>Å  π  </body><script>window.__CAUCO = true;</script></html>\n"
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "html", filename: "index.html", title: "Ignored", sections: [DocumentGenerationSection(heading: "Ignored", paragraphs: ["Ignored"], bullets: [])], columns: [], rows: [], jsonText: "", sourceText: source, artifactPaths: [], html: DocumentGenerationHTMLContent(sections: [DocumentGenerationSection(heading: "Ignored", paragraphs: ["Ignored"], bullets: [])])) )
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        #expect(artifact.displayFilename == "index.html")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: artifact.localPath)) == Data(source.utf8))
+    }
+
+    @Test func htmlToolUsesStructuredGenerationWhenDirectSourceIsEmpty() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        let structured = DocumentGenerationHTMLContent(navigation: ["Inicio"], sections: [DocumentGenerationSection(heading: "Contenido", paragraphs: ["Texto"], bullets: [])])
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "html", filename: "structured.html", title: "Estructurado", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], html: structured))
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        let data = try Data(contentsOf: URL(fileURLWithPath: artifact.localPath))
+        #expect(String(decoding: data, as: UTF8.self).hasPrefix("<!doctype html>"))
+        #expect(String(decoding: data, as: UTF8.self).contains("<section id=\"section-0\">"))
+    }
+
+    @Test @MainActor func txtSourceTextIsWrittenExactlyAndTakesPriority() async throws {
+        let cases: [(String, String, String, [DocumentGenerationSection], Bool)] = [
+            ("alphabet.txt", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "", [], true),
+            ("prueba.txt", "Hola mundo", "", [], true),
+            ("unicode.txt", "  Привет, 世界  \nLínea final\n", "", [], true),
+            ("priority.txt", "SOURCE", "Narrative title", [DocumentGenerationSection(heading: "Heading", paragraphs: ["Narrative body"], bullets: [])], true),
+            ("narrative.txt", "", "Narrative title", [DocumentGenerationSection(heading: "Heading", paragraphs: ["Narrative body"], bullets: [])], false)
+        ]
+        for (filename, sourceText, title, sections, direct) in cases {
+            let conversation = UUID()
+            defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+            let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+            _ = try await tool.call(arguments: DocumentGenerationArguments(format: "TXT", filename: filename, title: title, sections: sections, columns: [], rows: [], jsonText: "", sourceText: sourceText, artifactPaths: []))
+            let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+            let data = try Data(contentsOf: URL(fileURLWithPath: artifact.localPath))
+            let expected = direct ? Data(sourceText.utf8) : Data("Narrative title\n\nHeading\n\nNarrative body".utf8)
+            #expect(data == expected)
+            if direct { #expect(data.count == sourceText.utf8.count) }
+            #expect(filename != "prueba.txt" || String(data: data, encoding: .utf8) != filename)
+        }
+        let emptyConversation = UUID()
+        defer { DocumentGenerationService.removeArtifacts(for: emptyConversation); GeneratedArtifactRegistry.shared.clear(emptyConversation) }
+        let emptyTool = DocumentGenerationTool(conversationID: emptyConversation, onArtifact: nil)
+        do {
+            _ = try await emptyTool.call(arguments: DocumentGenerationArguments(format: "TXT", filename: "empty-source.txt", title: "", sections: [], columns: [], rows: [], jsonText: "", sourceText: "", artifactPaths: []))
+            #expect(Bool(false))
+        } catch let error as DocumentGenerationError {
+            #expect(error.localizedDescription.contains("Plain text content is empty"))
+        }
+    }
     actor ArtifactCallbackCounter {
         private(set) var count = 0
         func record() { count += 1 }

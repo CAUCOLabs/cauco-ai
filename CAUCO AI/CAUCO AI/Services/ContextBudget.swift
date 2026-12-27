@@ -14,3 +14,16 @@ struct ContextBudget {
             promptTokens + conversationTokens <= availableConversationTokens
     }
 }
+
+struct ContextMeasurement: Equatable {
+    let transcriptTokens: Int
+    let historyTokens: Int
+    let promptTokens: Int
+    let reservedGenerationTokens: Int
+    let estimatedSdkMargin: Int
+    let contextSize: Int
+
+    var measuredInputTokens: Int { transcriptTokens + promptTokens }
+    var admittedTokens: Int { measuredInputTokens + reservedGenerationTokens + estimatedSdkMargin }
+    var fits: Bool { admittedTokens <= contextSize }
+}

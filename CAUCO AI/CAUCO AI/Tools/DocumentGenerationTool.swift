@@ -9,11 +9,12 @@ struct DocumentGenerationTool: Tool {
     let conversationID: UUID
     let onArtifact: (@Sendable (GeneratedArtifact) -> Void)?
     var name: String { "create_document" }
-    var description: String { "Create one local CSV, TSV, PDF, TXT, Markdown (MD), HTML, XML, RTF, JSON or ZIP file per invocation. For ZIP archives, package only existing successfully generated artifacts. Generate all requested source documents before requesting their ZIP archive. Preserve the requested filename, title and content. Never create scripts or access arbitrary paths." }
+    var description: String { "Create one local CSV, TSV, PDF, TXT, Markdown (MD), Python (PY), TypeScript (TS), HTML, XML, RTF, JSON or ZIP file per invocation. For Python and TypeScript, generate complete executable source code implementing every requested requirement. Before submitting sourceText, self-check syntax, declared names, types, validation, error handling and dependency constraints. Never replace implementation with comments, a plan, a summary or placeholders. After successful creation, do not repeat, preview or reproduce the file contents in the assistant response; the artifact card provides Open and Save As. When the user requests a specific XML hierarchy, always use the structured xml object with rootName, namespaceDeclarations and ordered nodes; never substitute the legacy narrative XML structure. For ZIP archives, package only existing successfully generated artifacts. Generate all requested source documents before requesting their ZIP archive. Preserve the requested filename, title and content. Never create scripts or access arbitrary paths." }
     func call(arguments: DocumentGenerationArguments) async throws -> String {
         let invocationID = UUID().uuidString
 #if DEBUG
         Self.logger.debug("BEGIN invocation=\(invocationID, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) format=\(arguments.format, privacy: .public) filename=\(arguments.filename, privacy: .public)")
+        Self.logger.debug("ARGUMENTS invocation=\(invocationID, privacy: .public) htmlPresent=\(arguments.html != nil, privacy: .public) htmlSections=\(arguments.html?.sections.count ?? 0, privacy: .public) htmlCards=\(arguments.html?.cards.count ?? 0, privacy: .public) htmlTables=\(arguments.html?.tables.count ?? 0, privacy: .public) sourceTextBytes=\(arguments.sourceText.utf8.count, privacy: .public)")
 #endif
         do {
             let result = try await performCall(arguments: arguments, invocationID: invocationID)
@@ -29,11 +30,44 @@ struct DocumentGenerationTool: Tool {
         }
     }
 
+    static func checkedSource(_ raw: String, format: String) throws -> String {
+        let original = try Self.unwrapSource(raw, format: format)
+        let source = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !source.isEmpty else { throw DocumentGenerationError.invalidSpec("Source code is required in sourceText") }
+        guard source.contains(where: \.isNewline) else { throw DocumentGenerationError.invalidSpec("Source code must preserve line breaks; received a single-line implementation") }
+        guard !source.lowercased().hasPrefix("here is") && !source.lowercased().hasPrefix("explanation:") else { throw DocumentGenerationError.invalidSpec("Source code must not include explanatory prose") }
+        let executableLines = source.split(whereSeparator: \.isNewline).map(String.init).filter { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !trimmed.isEmpty && !trimmed.hasPrefix("#") && !trimmed.hasPrefix("//")
+        }
+        guard !executableLines.isEmpty else { throw DocumentGenerationError.invalidSpec("Source content contains comments only; executable implementation is required") }
+        return original
+    }
+
+    private static func unwrapSource(_ raw: String, format: String) throws -> String {
+        let lines = raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let markers = lines.indices.filter { lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("~~~") || lines[$0].trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+        guard let first = markers.first else { return raw }
+        let last = markers.last!
+        let opening = lines[first].trimmingCharacters(in: .whitespaces)
+        let fence = String(opening.prefix(3))
+        let language = opening.dropFirst(3).trimmingCharacters(in: .whitespaces).lowercased()
+        let allowed = ["py", "python"].contains(format) ? ["py", "python", "python3"] : ["ts", "typescript"]
+        guard markers.count == 2, language.isEmpty || allowed.contains(language),
+              lines[last].trimmingCharacters(in: .whitespaces) == fence,
+              raw[..<lines[first].startIndex].allSatisfy(\.isWhitespace),
+              raw[lines[last].endIndex...].allSatisfy(\.isWhitespace) else {
+            throw DocumentGenerationError.invalidSpec("Expected one complete source block matching the requested language, without surrounding prose")
+        }
+        return String(raw[lines[first + 1].startIndex..<lines[last].startIndex])
+    }
+
     private func performCall(arguments: DocumentGenerationArguments, invocationID: String) async throws -> String {
         let service = try DocumentGenerationService(conversationID: conversationID)
         var sections = arguments.sections.map { GeneratedSection(heading: $0.heading, paragraphs: $0.paragraphs, bullets: $0.bullets, tables: $0.tables.map { GeneratedTable(columns: $0.columns, rows: $0.rows, alignments: $0.alignments) }) }
         let format = arguments.format.lowercased()
         if format == "txt" {
+            let sourceTextHasContent = !arguments.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             sections = sections.compactMap { section in
                 let paragraphs = section.paragraphs.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 let bullets = section.bullets.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -41,8 +75,8 @@ struct DocumentGenerationTool: Tool {
                 return GeneratedSection(heading: section.heading, paragraphs: paragraphs, bullets: bullets, tables: section.tables.map { GeneratedTable(columns: $0.columns, rows: $0.rows, alignments: $0.alignments) })
             }
             let titleHasContent = !arguments.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            guard titleHasContent || !sections.isEmpty else { throw DocumentGenerationError.invalidSpec("Plain text content is empty") }
-        } else if ["markdown", "md", "html", "pdf", "xml", "rtf"].contains(format) {
+            guard sourceTextHasContent || titleHasContent || !sections.isEmpty else { throw DocumentGenerationError.invalidSpec("Plain text content is empty") }
+        } else if ["markdown", "md", "pdf", "rtf"].contains(format) {
             let emptySections = sections.filter { $0.heading.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             let contentlessSections = sections.filter { $0.paragraphs.isEmpty && $0.bullets.isEmpty }
             let genericSections = sections.filter { $0.heading.lowercased().hasPrefix("section ") }
@@ -51,6 +85,12 @@ struct DocumentGenerationTool: Tool {
             if !valid { Self.logger.error("VALIDATION_FAIL invocation=\(invocationID, privacy: .public) narrativeEmpty=\(sections.isEmpty, privacy: .public) emptyHeadingCount=\(emptySections.count, privacy: .public) contentlessCount=\(contentlessSections.count, privacy: .public) genericHeadingCount=\(genericSections.count, privacy: .public)") }
 #endif
             guard valid else { throw DocumentGenerationError.invalidSpec("Narrative sections are incomplete") }
+        }
+        if format == "html" {
+            let html = arguments.html
+            let directHTML = !arguments.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard directHTML || (!arguments.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                  (html?.sections.isEmpty == false || html?.cards.isEmpty == false || html?.tables.isEmpty == false || !sections.isEmpty)) else { throw DocumentGenerationError.invalidSpec("HTML content is empty") }
         }
         let filename = arguments.filename
         let artifact: GeneratedArtifact
@@ -77,8 +117,35 @@ struct DocumentGenerationTool: Tool {
                 return GeneratedTable(columns: table.columns, rows: table.rows, alignments: table.alignments)
             }
             artifact = try service.generatePDF(NarrativeDocumentSpec(title: arguments.title, format: "pdf", sections: sections, tables: tables, suggestedFilename: filename, subtitle: arguments.subtitle))
-        case "txt", "markdown", "md", "html": artifact = try service.generateNarrative(NarrativeDocumentSpec(title: arguments.title, format: arguments.format, sections: sections, tables: [], suggestedFilename: filename))
-        case "xml": artifact = try service.generateXML(title: arguments.title, sections: sections, filename: filename)
+        case "html":
+            if !arguments.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                artifact = try service.generateSource(title: "", sections: [GeneratedSection(heading: "", paragraphs: [arguments.sourceText], bullets: [])], format: "html", filename: filename)
+            } else {
+                let html = arguments.html ?? DocumentGenerationHTMLContent(sections: arguments.sections, tables: arguments.tables.map { DocumentGenerationTable(columns: $0.columns, rows: $0.rows, alignments: $0.alignments) })
+                artifact = try service.generateHTML(title: arguments.title, subtitle: arguments.subtitle, content: html, filename: filename)
+            }
+        case "txt":
+            if !arguments.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                artifact = try service.generateSource(title: "", sections: [GeneratedSection(heading: "", paragraphs: [arguments.sourceText], bullets: [])], format: "txt", filename: filename)
+            } else {
+                artifact = try service.generateNarrative(NarrativeDocumentSpec(title: arguments.title, format: arguments.format, sections: sections, tables: [], suggestedFilename: filename))
+            }
+        case "markdown", "md": artifact = try service.generateNarrative(NarrativeDocumentSpec(title: arguments.title, format: arguments.format, sections: sections, tables: [], suggestedFilename: filename))
+        case "py", "python", "ts", "typescript":
+            let original = try Self.checkedSource(arguments.sourceText, format: format)
+            let ext = ["py", "python"].contains(format) ? "py" : "ts"
+            let validation = try await LocalSourceCheck.check(original, ext: ext)
+            guard validation.diagnostic.isEmpty else { throw DocumentGenerationError.invalidSpec(validation.diagnostic) }
+            artifact = try service.generateSource(title: arguments.title, sections: [GeneratedSection(heading: "", paragraphs: [original], bullets: [])], format: ext, filename: filename)
+        case "xml":
+            if !arguments.xmlText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Self.logger.debug("XML_PATH selected=direct-text bytes=\(arguments.xmlText.utf8.count, privacy: .public)")
+                artifact = try service.generateXMLText(arguments.xmlText, filename: filename)
+            } else {
+                guard let xml = arguments.xml else { throw DocumentGenerationError.invalidSpec("XML content is required: provide complete xmlText or structured xml") }
+                Self.logger.debug("XML_PATH selected=structured nodes=\(xml.nodes.count, privacy: .public)")
+                artifact = try service.generateXML(xml, filename: filename)
+            }
         case "rtf": artifact = try service.generateRTF(title: arguments.title, sections: sections, filename: filename)
         case "json":
             guard let data = arguments.jsonText.data(using: .utf8), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw DocumentGenerationError.invalidSpec("JSON content") }
@@ -122,7 +189,8 @@ struct DocumentGenerationTool: Tool {
         }
         await GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversationID)
 #if DEBUG
-        Self.logger.debug("REGISTER invocation=\(invocationID, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) filename=\(artifact.displayFilename, privacy: .public) id=\(artifact.id.uuidString, privacy: .public) bytes=\(artifact.byteCount, privacy: .public)")
+        let registeredCount = await GeneratedArtifactRegistry.shared.artifacts(for: conversationID).count
+        Self.logger.debug("REGISTER invocation=\(invocationID, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) filename=\(artifact.displayFilename, privacy: .public) id=\(artifact.id.uuidString, privacy: .public) bytes=\(artifact.byteCount, privacy: .public) artifactCount=\(registeredCount, privacy: .public)")
 #endif
         onArtifact?(artifact)
         return "Verified artifact: \(artifact.displayFilename), format=\(artifact.format), bytes=\(artifact.byteCount)"

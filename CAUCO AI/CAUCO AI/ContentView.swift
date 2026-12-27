@@ -16,9 +16,9 @@ struct ContentView: View {
     @State private var showingFileImporter = false
     @State private var pasteMonitor: Any?
     @State private var previewArtifact: GeneratedArtifact?
-    init(modelContext: ModelContext, settings: AppSettings) {
+    @State private var saveError: Error?
+    init(modelContext: ModelContext, settings: AppSettings, sessionManager: FoundationModelSessionManager) {
         self.settings = settings
-        let sessionManager = FoundationModelSessionManager(settings: settings)
         let viewModel = ChatViewModel(modelContext: modelContext, sessionManager: sessionManager)
         _viewModel = State(initialValue: viewModel)
     }
@@ -50,6 +50,11 @@ struct ContentView: View {
             TextField("Conversation name", text: $renameText)
             Button("Rename") { viewModel.renameCurrentConversation(to: renameText) }
             Button("Cancel", role: .cancel) {}
+        }
+        .alert("Save As failed", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
+            Button("OK", role: .cancel) { saveError = nil }
+        } message: {
+            Text(saveError?.localizedDescription ?? "The file could not be exported.")
         }
     }
 
@@ -196,10 +201,14 @@ struct ContentView: View {
                                         }
                                         .foregroundStyle(.secondary)
                                     }
-                                    MarkdownMessageView(
-                                        content: message.content,
-                                        textSize: settings.textSize
-                                    )
+                                    // Generated files are already available through the artifact card.
+                                    // Do not render a second, context-heavy copy of their contents.
+                                    if message.artifacts.isEmpty {
+                                        MarkdownMessageView(
+                                            content: message.content,
+                                            textSize: settings.textSize
+                                        )
+                                    }
                                     if !message.artifacts.isEmpty { artifactCards(message.artifacts) }
                                 }
                             }
@@ -226,11 +235,11 @@ struct ContentView: View {
 
     @ViewBuilder private func artifactCards(_ artifacts: [GeneratedArtifact]) -> some View {
         VStack(alignment: .leading, spacing: 6) { ForEach(artifacts) { artifact in
-            HStack { Image(systemName: artifact.format == "pdf" ? "doc.richtext" : artifact.format == "zip" ? "archivebox" : "doc.text"); VStack(alignment: .leading) { Text(artifact.displayFilename).font(.caption).fontWeight(.semibold); Text("\(artifact.format.uppercased()) · \(artifact.byteCount) bytes").font(.caption2).foregroundStyle(.secondary) }; Spacer(); Button("Preview") { previewArtifact = artifact }.buttonStyle(.borderless); Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: artifact.localPath)) }.buttonStyle(.borderless); Button("Save As") { saveArtifact(artifact) }.buttonStyle(.borderless) }
+            HStack { Image(systemName: artifact.format == "pdf" ? "doc.richtext" : artifact.format == "zip" ? "archivebox" : "doc.text"); VStack(alignment: .leading) { Text(artifact.displayFilename).font(.caption).fontWeight(.semibold); Text("\(artifact.format.uppercased()) · \(artifact.byteCount) bytes").font(.caption2).foregroundStyle(.secondary) }; Spacer(); Button("Open") { if artifact.format.lowercased() == "zip" { NSWorkspace.shared.open(URL(fileURLWithPath: artifact.localPath)) } else { previewArtifact = artifact } }.buttonStyle(.borderless); Button("Save As") { saveArtifact(artifact) }.buttonStyle(.borderless) }
             .padding(8).background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
         } }
     }
-    private func saveArtifact(_ artifact: GeneratedArtifact) { let panel = NSSavePanel(); panel.nameFieldStringValue = artifact.displayFilename; panel.canCreateDirectories = true; if panel.runModal() == .OK, let target = panel.url { try? FileManager.default.copyItem(at: URL(fileURLWithPath: artifact.localPath), to: target) } }
+    private func saveArtifact(_ artifact: GeneratedArtifact) { let panel = NSSavePanel(); panel.nameFieldStringValue = artifact.displayFilename; panel.canCreateDirectories = true; if panel.runModal() == .OK, let target = panel.url { do { try FileManager.default.copyItem(at: URL(fileURLWithPath: artifact.localPath), to: target) } catch { saveError = error } } }
 
 
     private var composer: some View {
@@ -387,5 +396,7 @@ private struct PDFArtifactView: NSViewRepresentable {
 
 #Preview {
     let container = try! ConversationPersistence.makeContainer()
-    ContentView(modelContext: container.mainContext, settings: AppSettings())
+    let settings = AppSettings()
+    ContentView(modelContext: container.mainContext, settings: settings,
+                sessionManager: FoundationModelSessionManager(settings: settings))
 }

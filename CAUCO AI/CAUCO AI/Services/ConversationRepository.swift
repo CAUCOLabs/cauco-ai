@@ -70,7 +70,9 @@ final class ConversationRepository {
             modelContext.insert(ConversationMessage(id: message.id, conversation: conversation,
                 role: message.isUser ? "user" : "assistant", content: message.content, sortOrder: index, attachmentData: attachmentData))
         }
-        conversation.transcriptData = transcriptData
+        // nil means that the caller has no new valid transcript. Preserve the
+        // last successfully persisted model state while still saving messages.
+        if let transcriptData { conversation.transcriptData = transcriptData }
         conversation.modifiedAt = .now
         try save()
     }

@@ -3,10 +3,14 @@ import Observation
 import SwiftData
 import FoundationModels
 import AppKit
+import os
 
 @MainActor
 @Observable
 final class ChatViewModel {
+#if DEBUG
+    private static let logger = Logger(subsystem: "com.cauco.ai", category: "ChatTurn")
+#endif
     struct ConversationSummary: Identifiable, Equatable {
         let id: UUID
         let title: String
@@ -51,11 +55,7 @@ final class ChatViewModel {
                 Self.message(from: $0)
             }
             GeneratedArtifactRegistry.shared.restoreHistorical(messages.flatMap(\.artifacts), conversationID: conversation.id)
-            if let transcript = try repository.fetchTranscript(conversationID: conversation.id) {
-                try sessionManager.restoreSession(for: conversation.id, transcriptData: transcript)
-            } else {
-                try sessionManager.createSession(for: conversation.id)
-            }
+            try sessionManager.ensureSession(for: conversation.id, transcriptData: try repository.fetchTranscript(conversationID: conversation.id))
         } catch {
             conversationID = UUID()
             errorMessage = error.localizedDescription
@@ -92,9 +92,7 @@ final class ChatViewModel {
         do {
             try persistCurrentSession()
             let conversation = try requireConversation(id: id)
-            if let transcript = try repository.fetchTranscript(conversationID: id) {
-                try sessionManager.restoreSession(for: id, transcriptData: transcript)
-            } else { try sessionManager.createSession(for: id) }
+            try sessionManager.ensureSession(for: id, transcriptData: try repository.fetchTranscript(conversationID: id))
             try sessionManager.releaseSession(for: conversationID)
             conversationID = conversation.id
             messages = try repository.fetchMessages(conversationID: id).map {
@@ -269,6 +267,9 @@ final class ChatViewModel {
         }
 
         let responseID = UUID()
+#if DEBUG
+        Self.logger.debug("TURN_BEGIN conversation=\(self.conversationID.uuidString, privacy: .public) turn=\(responseID.uuidString, privacy: .public)")
+#endif
 
         messages.append(
             ChatMessage(
@@ -293,7 +294,7 @@ final class ChatViewModel {
 
             do {
                 await GeneratedArtifactRegistry.shared.beginTurn(conversationID)
-                let context = ContextBudget(contextSize: sessionManager.contextSize, reservedGenerationTokens: 512, systemTokens: 512)
+                let context = ContextBudget(contextSize: sessionManager.contextSize, reservedGenerationTokens: 2048, systemTokens: 512)
                 let directAttachments = attachments.filter { DocumentAnalysisCoordinator.estimatedTokens($0.content) < context.availableConversationTokens / 2 }
                 let attachmentPrompt = directAttachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
                 let retrieved: [IndexedFragment]?
@@ -315,12 +316,9 @@ final class ChatViewModel {
                     admitted.removeLast()
                 }
                 let finalPrompt = assembled(admitted)
-                guard try await sessionManager.promptFitsContext(for: conversationID, prompt: finalPrompt) else {
-                    throw FoundationModelSessionManagerError.promptExceedsContextLimit(
-                        try await sessionManager.contextUsage(for: conversationID).used,
-                        sessionManager.contextSize - context.reservedGenerationTokens)
-                }
-                try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt) { partial in
+                // streamResponse performs the final context reduction atomically before
+                // generation. Do not reject here based on the unreduced transcript.
+                try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "") { partial in
                     if let index = self.messages.firstIndex(
                         where: { $0.id == responseID }
                     ) {
@@ -332,13 +330,28 @@ final class ChatViewModel {
                     ? "Older context reduced · \(usage.used)/\(usage.limit) tokens"
                     : "Context \(usage.used)/\(usage.limit) tokens"
                 let transcript = try sessionManager.exportTranscript(for: conversationID)
+#if DEBUG
+                Self.logger.debug("TURN_ARTIFACTS conversation=\(self.conversationID.uuidString, privacy: .public) turn=\(responseID.uuidString, privacy: .public) count=\(self.messages.first(where: { $0.id == responseID })?.artifacts.count ?? 0, privacy: .public)")
+#endif
                 try repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                  transcriptData: transcript)
+#if DEBUG
+                Self.logger.debug("TRANSCRIPT_PERSISTED conversation=\(self.conversationID.uuidString, privacy: .public) bytes=\(transcript.count, privacy: .public)")
+#endif
+#if DEBUG
+                Self.logger.debug("TURN_END conversation=\(self.conversationID.uuidString, privacy: .public) turn=\(responseID.uuidString, privacy: .public) status=success")
+#endif
                 refreshConversationList()
             } catch {
+#if DEBUG
+                Self.logger.error("TURN_END conversation=\(self.conversationID.uuidString, privacy: .public) turn=\(responseID.uuidString, privacy: .public) status=error error=\(String(describing: error), privacy: .public)")
+#endif
                 errorMessage = Self.userFacingError(error)
                 try? repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                   transcriptData: nil)
+#if DEBUG
+                Self.logger.debug("TRANSCRIPT_PRESERVED conversation=\(self.conversationID.uuidString, privacy: .public) reason=generation-error")
+#endif
                 refreshConversationList()
             }
         }
