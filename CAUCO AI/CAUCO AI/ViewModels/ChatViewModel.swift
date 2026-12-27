@@ -23,6 +23,7 @@ final class ChatViewModel {
     var errorMessage: String?
     var pendingAttachments: [ChatAttachment] = []
     var attachmentGroups: [AttachmentGroup] = []
+    private(set) var selectedArtifactID: UUID?
     private(set) var toolActivityText: String?
     private(set) var contextUsageText: String?
     private(set) var documentAnalysisProgress: DocumentAnalysisCoordinator.Progress?
@@ -33,6 +34,28 @@ final class ChatViewModel {
     private var generationTask: Task<Void, Never>?
     private var convertingLongPrompt = false
     private(set) var conversationID: UUID
+
+    var selectedArtifact: GeneratedArtifact? {
+        guard let selectedArtifactID else { return nil }
+        return GeneratedArtifactRegistry.shared.artifacts(for: conversationID).first { $0.id == selectedArtifactID }
+    }
+
+    func selectArtifactForEditing(_ artifact: GeneratedArtifact) {
+        guard GeneratedArtifactContentRecovery.supports(format: artifact.format),
+              GeneratedArtifactRegistry.shared.artifacts(for: conversationID).contains(where: { $0.id == artifact.id }) else { return }
+        selectedArtifactID = artifact.id
+#if DEBUG
+        Self.logger.debug("ARTIFACT_SELECTED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(artifact.id.uuidString, privacy: .public) bytes=\(artifact.byteCount, privacy: .public) format=\(artifact.format, privacy: .public)")
+#endif
+    }
+
+    func clearSelectedArtifact() {
+        guard let id = selectedArtifactID else { return }
+        selectedArtifactID = nil
+#if DEBUG
+        Self.logger.debug("ARTIFACT_SELECTION_CLEARED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(id.uuidString, privacy: .public)")
+#endif
+    }
 
     init(modelContext: ModelContext,
          sessionManager: FoundationModelSessionManager) {
@@ -82,6 +105,7 @@ final class ChatViewModel {
             try sessionManager.releaseSession(for: conversationID)
             conversationID = conversation.id
             messages = []; prompt = ""; pendingAttachments = []; attachmentGroups = []; contextUsageText = nil; errorMessage = nil
+            selectedArtifactID = nil
             UserDefaults.standard.set(conversation.id.uuidString, forKey: Self.selectedConversationKey)
             refreshConversationList()
         } catch { errorMessage = error.localizedDescription }
@@ -100,6 +124,7 @@ final class ChatViewModel {
             }
             GeneratedArtifactRegistry.shared.restoreHistorical(messages.flatMap(\.artifacts), conversationID: id)
             prompt = ""; pendingAttachments = []; attachmentGroups = []; contextUsageText = nil; errorMessage = nil
+            selectedArtifactID = nil
             UserDefaults.standard.set(id.uuidString, forKey: Self.selectedConversationKey)
             refreshConversationList()
         } catch { errorMessage = error.localizedDescription }
@@ -291,12 +316,23 @@ final class ChatViewModel {
         }
         generationTask = Task { @MainActor in
             defer { isGenerating = false }
+            var artifactContextAdmissionAttempted = false
+            var artifactContextAdmitted = false
 
             do {
                 await GeneratedArtifactRegistry.shared.beginTurn(conversationID)
                 let context = ContextBudget(contextSize: sessionManager.contextSize, reservedGenerationTokens: 2048, systemTokens: 512)
                 let directAttachments = attachments.filter { DocumentAnalysisCoordinator.estimatedTokens($0.content) < context.availableConversationTokens / 2 }
                 let attachmentPrompt = directAttachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
+                let selectedArtifactID = self.selectedArtifactID
+                let artifactPrompt: String
+                if let selectedArtifactID {
+                    let recovered = try GeneratedArtifactContentRecovery().recover(conversationID: conversationID, artifactID: selectedArtifactID)
+                    artifactPrompt = "\n\n[Artifact data for editing: \(recovered.displayFilename)]\n\(recovered.content)\n[End artifact data]\n"
+#if DEBUG
+                    Self.logger.debug("ARTIFACT_RECOVERED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(selectedArtifactID.uuidString, privacy: .public) bytes=\(recovered.byteCount, privacy: .public)")
+#endif
+                } else { artifactPrompt = "" }
                 let retrieved: [IndexedFragment]?
                 do {
                     retrieved = try documentIndex?.search(input, conversationID: conversationID, limit: 64)
@@ -306,7 +342,7 @@ final class ChatViewModel {
                 let candidates = retrieved ?? []
                 var admitted = candidates
                 func assembled(_ values: [IndexedFragment]) -> String {
-                    input + attachmentPrompt + values.map(DocumentAnalysisCoordinator.sourceText).joined()
+                    input + artifactPrompt + attachmentPrompt + values.map(DocumentAnalysisCoordinator.sourceText).joined()
                 }
                 // Search results are already relevance-ranked. Remove only the
                 // lowest-ranked suffix until the actual SDK tokenizer fits.
@@ -316,9 +352,15 @@ final class ChatViewModel {
                     admitted.removeLast()
                 }
                 let finalPrompt = assembled(admitted)
-                // streamResponse performs the final context reduction atomically before
-                // generation. Do not reject here based on the unreduced transcript.
-                try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "") { partial in
+                artifactContextAdmissionAttempted = selectedArtifactID != nil
+                let prepared = try await sessionManager.preparePrompt(for: conversationID, prompt: finalPrompt, reservedGenerationTokens: 2048)
+                artifactContextAdmitted = selectedArtifactID != nil
+#if DEBUG
+                if let selectedArtifactID {
+                    Self.logger.debug("ARTIFACT_CONTEXT_ADMITTED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(selectedArtifactID.uuidString, privacy: .public) bytes=\(self.selectedArtifact?.byteCount ?? 0, privacy: .public) transcriptTokens=\(prepared.measurement.transcriptTokens, privacy: .public) promptTokens=\(prepared.measurement.promptTokens, privacy: .public) admittedTokens=\(prepared.measurement.admittedTokens, privacy: .public) reserve=\(prepared.reservedGenerationTokens, privacy: .public)")
+                }
+#endif
+                try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "", prepared: prepared) { partial in
                     if let index = self.messages.firstIndex(
                         where: { $0.id == responseID }
                     ) {
@@ -335,6 +377,9 @@ final class ChatViewModel {
 #endif
                 try repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                  transcriptData: transcript)
+                if selectedArtifactID != nil, !(self.messages.first(where: { $0.id == responseID })?.artifacts.isEmpty ?? true) {
+                    clearSelectedArtifact()
+                }
 #if DEBUG
                 Self.logger.debug("TRANSCRIPT_PERSISTED conversation=\(self.conversationID.uuidString, privacy: .public) bytes=\(transcript.count, privacy: .public)")
 #endif
@@ -344,9 +389,13 @@ final class ChatViewModel {
                 refreshConversationList()
             } catch {
 #if DEBUG
+                if artifactContextAdmissionAttempted && !artifactContextAdmitted, let selectedArtifactID = self.selectedArtifactID {
+                    Self.logger.error("ARTIFACT_CONTEXT_REJECTED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(selectedArtifactID.uuidString, privacy: .public) bytes=\(self.selectedArtifact?.byteCount ?? 0, privacy: .public) reserve=2048 reason=\(String(describing: error), privacy: .public)")
+                }
                 Self.logger.error("TURN_END conversation=\(self.conversationID.uuidString, privacy: .public) turn=\(responseID.uuidString, privacy: .public) status=error error=\(String(describing: error), privacy: .public)")
 #endif
                 errorMessage = Self.userFacingError(error)
+                prompt = input
                 try? repository.saveCompletedTurn(conversationID: conversationID, messages: messages,
                                                   transcriptData: nil)
 #if DEBUG

@@ -9,7 +9,121 @@ import SwiftData
 
 private extension Array where Element == ChatAttachment { var single: ChatAttachment? { count == 1 ? first : nil } }
 
+private func recoveryArtifact(format: String, path: URL, status: String = "verified") -> GeneratedArtifact {
+    GeneratedArtifact(id: UUID(), displayFilename: path.lastPathComponent, format: format, byteCount: 0, createdAt: .now, localPath: path.path, status: status)
+}
+
 struct CAUCO_AITests {
+    @Test @MainActor func artifactSelectionIsSingleTextualAndClearable() throws {
+        let container = try ConversationPersistence.makeContainer()
+        let repository = ConversationRepository(modelContext: container.mainContext)
+        let conversation = try repository.createConversation()
+        let manager = FoundationModelSessionManager()
+        let viewModel = ChatViewModel(modelContext: container.mainContext, sessionManager: manager)
+        let service = try DocumentGenerationService(conversationID: conversation.id)
+        defer { DocumentGenerationService.removeArtifacts(for: conversation.id); GeneratedArtifactRegistry.shared.clear(conversation.id) }
+        let html = try service.generateSource(title: "", sections: [GeneratedSection(heading: "", paragraphs: ["<p>one</p>"], bullets: [])], format: "html", filename: "one.html")
+        let binary = GeneratedArtifact(id: UUID(), displayFilename: "one.pdf", format: "pdf", byteCount: 1, createdAt: .now, localPath: html.localPath, status: "verified")
+        GeneratedArtifactRegistry.shared.add(html, conversationID: viewModel.conversationID)
+        GeneratedArtifactRegistry.shared.add(binary, conversationID: viewModel.conversationID)
+        viewModel.selectArtifactForEditing(html)
+        #expect(viewModel.selectedArtifactID == html.id)
+        viewModel.selectArtifactForEditing(binary)
+        #expect(viewModel.selectedArtifactID == html.id)
+        viewModel.clearSelectedArtifact()
+        #expect(viewModel.selectedArtifactID == nil)
+    }
+
+    @Test @MainActor func recoversExactTextualArtifactContentAndRejectsUnsafeInputs() throws {
+        let conversation = UUID(); let other = UUID()
+        defer { DocumentGenerationService.removeArtifacts(for: conversation); DocumentGenerationService.removeArtifacts(for: other); GeneratedArtifactRegistry.shared.clear(conversation); GeneratedArtifactRegistry.shared.clear(other) }
+        let service = try DocumentGenerationService(conversationID: conversation)
+        let source = "<!doctype html>\n<style> .x { color: red; } </style>\n<script>const café = '雪';</script>\n"
+        let artifact = try service.generateSource(title: "", sections: [GeneratedSection(heading: "", paragraphs: [source], bullets: [])], format: "html", filename: "exact.html")
+        GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversation)
+        let recovered = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id)
+        #expect(recovered.content == source)
+        #expect(recovered.byteCount == Data(source.utf8).count)
+        #expect((try? GeneratedArtifactContentRecovery().recover(conversationID: other, artifactID: artifact.id)) == nil)
+        #expect((try? GeneratedArtifactContentRecovery(maxBytes: 2).recover(conversationID: conversation, artifactID: artifact.id)) == nil)
+    }
+
+    @Test @MainActor func recoversExactTXTWithoutChangingUnicodeWhitespaceOrNewlines() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation)
+        let url = service.root.appendingPathComponent("exact.txt")
+        let source = "  Línea café  \n\n雪\tfin\r\n"
+        try Data(source.utf8).write(to: url)
+        let artifact = recoveryArtifact(format: "txt", path: url); GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversation)
+        let result = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id)
+        #expect(result.content == source); #expect(result.byteCount == Data(source.utf8).count)
+    }
+
+    @Test @MainActor func recoversHistoricalRestoredArtifact() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation); let url = service.root.appendingPathComponent("historical.md")
+        try Data("# histórico\n".utf8).write(to: url)
+        let artifact = recoveryArtifact(format: "markdown", path: url)
+        GeneratedArtifactRegistry.shared.restoreHistorical([artifact], conversationID: conversation)
+        #expect(try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id).content == "# histórico\n")
+    }
+
+    @Test @MainActor func rejectsUnregisteredArtifactWithSpecificError() throws {
+        let conversation = UUID(); defer { GeneratedArtifactRegistry.shared.clear(conversation) }
+        let id = UUID()
+        do { _ = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: id); #expect(Bool(false)) }
+        catch let error as GeneratedArtifactContentRecoveryError { #expect(error == .artifactNotFound(id)) }
+        catch { #expect(Bool(false)) }
+    }
+
+    @Test @MainActor func rejectsDeletedPhysicalFile() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation); let url = service.root.appendingPathComponent("deleted.txt")
+        try Data("gone".utf8).write(to: url); let artifact = recoveryArtifact(format: "txt", path: url); GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversation); try FileManager.default.removeItem(at: url)
+        do { _ = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id); #expect(Bool(false)) }
+        catch let error as GeneratedArtifactContentRecoveryError { #expect(error == .fileNotFound) }
+        catch { #expect(Bool(false)) }
+    }
+
+    @Test @MainActor func rejectsBinaryFormat() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation); let url = service.root.appendingPathComponent("image.bin"); try Data([0, 1, 2]).write(to: url)
+        let artifact = recoveryArtifact(format: "pdf", path: url); GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversation)
+        do { _ = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id); #expect(Bool(false)) }
+        catch let error as GeneratedArtifactContentRecoveryError { #expect(error == .unsupportedFormat("pdf")) }
+        catch { #expect(Bool(false)) }
+    }
+
+    @Test @MainActor func rejectsInvalidUTF8() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation); let url = service.root.appendingPathComponent("invalid.txt"); try Data([0xc3, 0x28]).write(to: url)
+        let artifact = recoveryArtifact(format: "txt", path: url); GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversation)
+        do { _ = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id); #expect(Bool(false)) }
+        catch let error as GeneratedArtifactContentRecoveryError { #expect(error == .invalidUTF8) }
+        catch { #expect(Bool(false)) }
+    }
+
+    @Test @MainActor func rejectsOutsideTraversalSymlinkAndSimilarPrefixPaths() throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); GeneratedArtifactRegistry.shared.clear(conversation) }
+        let service = try DocumentGenerationService(conversationID: conversation); let root = service.root
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-outside-\(UUID().uuidString)"); let similar = URL(fileURLWithPath: root.path + "-sibling")
+        defer { try? FileManager.default.removeItem(at: outside); try? FileManager.default.removeItem(at: similar) }
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true); try FileManager.default.createDirectory(at: similar, withIntermediateDirectories: true)
+        let outsideFile = outside.appendingPathComponent("outside.txt"); let similarFile = similar.appendingPathComponent("similar.txt"); try Data("x".utf8).write(to: outsideFile); try Data("y".utf8).write(to: similarFile)
+        let traversalFile = root.deletingLastPathComponent().appendingPathComponent("recovery-traversal-\(UUID().uuidString).txt"); try Data("z".utf8).write(to: traversalFile); defer { try? FileManager.default.removeItem(at: traversalFile) }
+        let traversal = recoveryArtifact(format: "txt", path: root.appendingPathComponent("../\(traversalFile.lastPathComponent)")); let external = recoveryArtifact(format: "txt", path: outsideFile); let prefixed = recoveryArtifact(format: "txt", path: similarFile)
+        for artifact in [traversal, external, prefixed] { GeneratedArtifactRegistry.shared.add(artifact, conversationID: conversation) }
+        for artifact in [traversal, external, prefixed] {
+            do { _ = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: artifact.id); #expect(Bool(false)) }
+            catch let error as GeneratedArtifactContentRecoveryError { #expect(error == .fileOutsideAuthorizedDirectory) }
+            catch { #expect(Bool(false)) }
+        }
+        let link = root.appendingPathComponent("escape.txt"); try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outsideFile); let symlinkArtifact = recoveryArtifact(format: "txt", path: link); GeneratedArtifactRegistry.shared.add(symlinkArtifact, conversationID: conversation)
+        do { _ = try GeneratedArtifactContentRecovery().recover(conversationID: conversation, artifactID: symlinkArtifact.id); #expect(Bool(false)) }
+        catch let error as GeneratedArtifactContentRecoveryError { #expect(error == .fileOutsideAuthorizedDirectory) }
+        catch { #expect(Bool(false)) }
+    }
+
     @Test @MainActor func failedTurnPreservesPersistedTranscriptAndVisibleMessages() throws {
         let container = try ConversationPersistence.makeContainer()
         let repository = ConversationRepository(modelContext: container.mainContext)
@@ -44,6 +158,54 @@ struct CAUCO_AITests {
         let secondReference = manager
         #expect(secondReference.instanceID == identity)
         #expect(secondReference === manager)
+    }
+
+    @Test @MainActor func sessionManagerPreparesSmallPromptAndBindsItToSession() async throws {
+        let manager = FoundationModelSessionManager(); let conversation = UUID(); try manager.createSession(for: conversation)
+        defer { try? manager.releaseSession(for: conversation) }
+        let prepared = try await manager.preparePrompt(for: conversation, prompt: "Return OK", reservedGenerationTokens: 2048)
+        #expect(prepared.conversationID == conversation)
+        #expect(prepared.prompt == "Return OK")
+        #expect(prepared.measurement.fits)
+        let repeated = try await manager.preparePrompt(for: conversation, prompt: "Return OK", reservedGenerationTokens: 2048)
+        #expect(repeated.conversationID == prepared.conversationID); #expect(repeated.sessionID == prepared.sessionID); #expect(repeated.prompt == prepared.prompt); #expect(repeated.transcriptFingerprint == prepared.transcriptFingerprint)
+    }
+
+    @Test @MainActor func sessionManagerRejectsOversizedPromptBeforeInference() async throws {
+        let manager = FoundationModelSessionManager(); let conversation = UUID(); try manager.createSession(for: conversation)
+        defer { try? manager.releaseSession(for: conversation) }
+        let prompt = String(repeating: "oversized ", count: 20_000)
+        do { _ = try await manager.preparePrompt(for: conversation, prompt: prompt, reservedGenerationTokens: 2048); #expect(Bool(false)) }
+        catch let error as FoundationModelSessionManagerError {
+            if case .promptExceedsContextLimit = error { #expect(Bool(true)) } else { #expect(Bool(false)) }
+        }
+        catch { #expect(Bool(false)) }
+    }
+
+    @Test @MainActor func preparedPromptCompactsPublicTranscriptAndPreservesCompleteRecentTurns() async throws {
+        let manager = FoundationModelSessionManager(); let conversation = UUID()
+        let entries: [Transcript.Entry] = (0..<80).flatMap { index in
+            [.prompt(.init(segments: [.text(.init(content: "turn \(index) " + String(repeating: "context ", count: 100)))])),
+             .response(.init(assetIDs: [], segments: [.text(.init(content: "response \(index) " + String(repeating: "result ", count: 100)))]))]
+        }
+        let data = try JSONEncoder().encode(Transcript(entries: entries)); try manager.restoreSession(for: conversation, transcriptData: data)
+        defer { try? manager.releaseSession(for: conversation) }
+        let before = try await manager.contextUsage(for: conversation)
+        let prepared = try await manager.preparePrompt(for: conversation, prompt: "Summarize the latest turn", reservedGenerationTokens: 2048)
+        let after = try await manager.contextUsage(for: conversation)
+        #expect(prepared.measurement.fits); #expect(after.used < before.used); #expect(manager.wasContextReduced(for: conversation))
+        let restored = try JSONDecoder().decode(Transcript.self, from: try manager.exportTranscript(for: conversation))
+        #expect(restored.count >= 3); #expect(restored.count < entries.count); #expect(restored.last != nil)
+    }
+
+    @Test @MainActor func preparedPromptRejectsReplacementPromptAndSession() async throws {
+        let manager = FoundationModelSessionManager(); let conversation = UUID(); try manager.createSession(for: conversation)
+        let prepared = try await manager.preparePrompt(for: conversation, prompt: "original")
+        try manager.releaseSession(for: conversation); try manager.createSession(for: conversation)
+        do { _ = try await manager.streamResponse(for: conversation, prompt: "changed", prepared: prepared, onPartial: { _ in }); #expect(Bool(false)) }
+        catch let error as FoundationModelSessionManagerError { #expect(error == .sessionNotFound(conversation)) }
+        catch { #expect(Bool(false)) }
+        try manager.releaseSession(for: conversation)
     }
 
     @Test func contextMeasurementUsesCompleteTranscriptAndExplicitReserve() {

@@ -235,7 +235,7 @@ struct ContentView: View {
 
     @ViewBuilder private func artifactCards(_ artifacts: [GeneratedArtifact]) -> some View {
         VStack(alignment: .leading, spacing: 6) { ForEach(artifacts) { artifact in
-            HStack { Image(systemName: artifact.format == "pdf" ? "doc.richtext" : artifact.format == "zip" ? "archivebox" : "doc.text"); VStack(alignment: .leading) { Text(artifact.displayFilename).font(.caption).fontWeight(.semibold); Text("\(artifact.format.uppercased()) · \(artifact.byteCount) bytes").font(.caption2).foregroundStyle(.secondary) }; Spacer(); Button("Open") { if artifact.format.lowercased() == "zip" { NSWorkspace.shared.open(URL(fileURLWithPath: artifact.localPath)) } else { previewArtifact = artifact } }.buttonStyle(.borderless); Button("Save As") { saveArtifact(artifact) }.buttonStyle(.borderless) }
+            HStack { Button { previewArtifact = artifact } label: { HStack { Image(systemName: artifact.format == "pdf" ? "doc.richtext" : artifact.format == "zip" ? "archivebox" : "doc.text"); VStack(alignment: .leading) { Text(artifact.displayFilename).font(.caption).fontWeight(.semibold); Text("\(artifact.format.uppercased()) · \(artifact.byteCount) bytes").font(.caption2).foregroundStyle(.secondary) }; Spacer() } }.buttonStyle(.plain).help("Preview \(artifact.displayFilename)"); Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: artifact.localPath)) }.buttonStyle(.borderless).help("Open with the associated application"); if GeneratedArtifactContentRecovery.supports(format: artifact.format) { Button("Revise") { viewModel.selectArtifactForEditing(artifact) }.buttonStyle(.borderless).help("Revise \(artifact.displayFilename) in chat") }; Button("Save As") { saveArtifact(artifact) }.buttonStyle(.borderless).help("Save a copy of \(artifact.displayFilename)") }
             .padding(8).background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
         } }
     }
@@ -245,6 +245,11 @@ struct ContentView: View {
     private var composer: some View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 12) {
+                if let artifact = viewModel.selectedArtifact {
+                    HStack { Image(systemName: "pencil.and.outline"); Text("Revising \(artifact.displayFilename)").font(.caption); Spacer(); Button("Cancel") { viewModel.clearSelectedArtifact() }.buttonStyle(.borderless) }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("Selected artifact \(artifact.displayFilename) for revision")
+                }
                 if !viewModel.pendingAttachments.isEmpty { attachmentLabels(viewModel.pendingAttachments, removable: true) }
                 ForEach(viewModel.attachmentGroups) { group in
                     DisclosureGroup("\(group.sourceName) · \(group.attachments.count) documents") {

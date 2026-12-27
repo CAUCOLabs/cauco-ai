@@ -1,6 +1,7 @@
 import Foundation
 import FoundationModels
 import os
+import CryptoKit
 
 enum FoundationModelSessionManagerError: Error, LocalizedError, Equatable {
     case sessionAlreadyExists(UUID)
@@ -24,6 +25,14 @@ enum FoundationModelSessionManagerError: Error, LocalizedError, Equatable {
 
 @MainActor
 final class FoundationModelSessionManager {
+    struct PreparedPrompt: Equatable, Sendable {
+        let conversationID: UUID
+        let sessionID: UUID
+        let prompt: String
+        let reservedGenerationTokens: Int
+        let transcriptFingerprint: String
+        let measurement: ContextMeasurement
+    }
 #if DEBUG
     private static let logger = Logger(subsystem: "com.cauco.ai", category: "FoundationModelSession")
 #endif
@@ -53,6 +62,7 @@ final class FoundationModelSessionManager {
     private let model: SystemLanguageModel
     private let settings: AppSettings
     private var sessions: [UUID: LanguageModelSession] = [:]
+    private var sessionIDs: [UUID: UUID] = [:]
     private var activeGenerations: Set<UUID> = []
     private var reducedSessions: Set<UUID> = []
     private var toolActivityHandler: (@MainActor (ToolExecution) -> Void)?
@@ -89,6 +99,7 @@ final class FoundationModelSessionManager {
         let instructions = [Self.systemInstructions, settings.languageInstruction, settings.customInstructions].filter { !$0.isEmpty }.joined(separator: "\n\n")
         let tools = registeredTools(for: conversationID)
         sessions[conversationID] = LanguageModelSession(model: model, tools: tools, instructions: instructions)
+        sessionIDs[conversationID] = UUID()
 #if DEBUG
         Self.logger.debug("SESSION_CREATE instance=\(self.instanceID.uuidString, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) reason=new tools=\(tools.map(\.name).joined(separator: ","), privacy: .public)")
 #endif
@@ -120,6 +131,7 @@ final class FoundationModelSessionManager {
         }
         let tools = registeredTools(for: conversationID)
         sessions[conversationID] = LanguageModelSession(model: model, tools: tools, transcript: transcript)
+        sessionIDs[conversationID] = UUID()
 #if DEBUG
         Self.logger.debug("SESSION_RESTORE instance=\(self.instanceID.uuidString, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) reason=persisted tools=\(tools.map(\.name).joined(separator: ","), privacy: .public) transcriptEntries=\(transcript.count, privacy: .public)")
 #endif
@@ -144,6 +156,7 @@ final class FoundationModelSessionManager {
         guard sessions.removeValue(forKey: conversationID) != nil else {
             throw FoundationModelSessionManagerError.sessionNotFound(conversationID)
         }
+        sessionIDs.removeValue(forKey: conversationID)
 #if DEBUG
         Self.logger.debug("SESSION_INVALIDATE instance=\(self.instanceID.uuidString, privacy: .public) conversation=\(conversationID.uuidString, privacy: .public) reason=release")
 #endif
@@ -273,7 +286,7 @@ final class FoundationModelSessionManager {
         return true
     }
 
-    func streamResponse(for conversationID: UUID, prompt: String, projectRequest: String = "", onPartial: @escaping (String) -> Void) async throws {
+    func streamResponse(for conversationID: UUID, prompt: String, projectRequest: String = "", prepared: PreparedPrompt? = nil, onPartial: @escaping (String) -> Void) async throws {
         let session = try requireSession(for: conversationID)
         guard activeGenerations.insert(conversationID).inserted else {
             throw FoundationModelSessionManagerError.sessionBusy(conversationID)
@@ -294,12 +307,35 @@ final class FoundationModelSessionManager {
         }
 #endif
         let files = LocalCodeProject.targets(projectRequest)
-        if !files.isEmpty, try await generateProject(files, request: projectRequest, id: conversationID, update: onPartial) {
+        if prepared == nil, !files.isEmpty, try await generateProject(files, request: projectRequest, id: conversationID, update: onPartial) {
             return
         }
-        try await reduceContextIfNeeded(for: conversationID, prompt: prompt, reservedGenerationTokens: 2048)
+        let admitted = try await preparedPrompt(for: conversationID, prompt: prompt, prepared: prepared)
         let options = GenerationOptions(temperature: settings.temperature, maximumResponseTokens: nil)
-        for try await partial in session.streamResponse(to: prompt, options: options) { onPartial(partial.content) }
+        for try await partial in session.streamResponse(to: admitted.prompt, options: options) { onPartial(partial.content) }
+    }
+
+    /// Compacts once if needed and validates the exact session state that will be used by streamResponse.
+    func preparePrompt(for conversationID: UUID, prompt: String, reservedGenerationTokens: Int = 2048) async throws -> PreparedPrompt {
+        try await reduceContextIfNeeded(for: conversationID, prompt: prompt, reservedGenerationTokens: reservedGenerationTokens)
+        let session = try requireSession(for: conversationID)
+        let measurement = try await measureContext(session: session, prompt: prompt, reservedGenerationTokens: reservedGenerationTokens)
+        guard measurement.fits else { throw FoundationModelSessionManagerError.promptExceedsContextLimit(measurement.promptTokens, contextSize - reservedGenerationTokens) }
+        return PreparedPrompt(conversationID: conversationID, sessionID: sessionIDs[conversationID] ?? UUID(), prompt: prompt, reservedGenerationTokens: reservedGenerationTokens, transcriptFingerprint: transcriptFingerprint(of: session.transcript), measurement: measurement)
+    }
+
+    private func preparedPrompt(for conversationID: UUID, prompt: String, prepared: PreparedPrompt?) async throws -> PreparedPrompt {
+        if let prepared {
+            guard prepared.conversationID == conversationID,
+                  prepared.prompt == prompt,
+                  prepared.sessionID == sessionIDs[conversationID],
+                  prepared.reservedGenerationTokens == 2048,
+                  prepared.transcriptFingerprint == transcriptFingerprint(of: (try requireSession(for: conversationID)).transcript) else {
+                throw FoundationModelSessionManagerError.sessionNotFound(conversationID)
+            }
+            return prepared
+        }
+        return try await preparePrompt(for: conversationID, prompt: prompt)
     }
 
     func contextUsage(for conversationID: UUID) async throws -> (used: Int, limit: Int) {
@@ -327,6 +363,14 @@ final class FoundationModelSessionManager {
             reservedGenerationTokens: reservedGenerationTokens,
             estimatedSdkMargin: 0,
             contextSize: contextSize)
+    }
+
+    private func transcriptFingerprint(of transcript: Transcript) -> String {
+        // Transcript's Codable encoding contains SDK-generated serialization state and is
+        // not stable across repeated encodes of the same public transcript. Fingerprint
+        // the public entry values instead; this is content-sensitive, not count-based.
+        let data = Data(String(describing: Array(transcript)).utf8)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     private func reduceContextIfNeeded(for conversationID: UUID, prompt: String, reservedGenerationTokens: Int) async throws {
