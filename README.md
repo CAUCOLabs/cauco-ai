@@ -36,7 +36,7 @@ Connect CAUCO AI to VS Code, attach an active document or selection, and ask que
 
 ## Download
 
-The first public macOS DMG release is forthcoming. Distribution and installation requirements will be documented when the release is available.
+The current v0.1.0 Developer Preview is available as source code under the Apache License 2.0. A signed and notarized macOS DMG is planned for a future release once Developer ID signing and notarization are available.
 
 ## Requirements
 
@@ -68,8 +68,9 @@ xcodebuild -project "CAUCO AI/CAUCO AI.xcodeproj" \\
   -scheme "CAUCO AI" -configuration Debug -sdk macosx build
 ```
 
-The built application is placed in Xcode's DerivedData products directory. A
-DMG is not currently published.
+The built application is placed in Xcode's DerivedData products directory. The
+Developer Preview does not currently include a DMG; public binary distribution
+will follow with Developer ID signing and notarization.
 
 The companion VS Code extension source is located in `vscode-extension/`. Install
 the extension through your normal VS Code extension workflow, then use CAUCO AI's
