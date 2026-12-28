@@ -3,9 +3,7 @@ import FoundationModels
 import os
 
 struct DocumentGenerationTool: Tool {
-#if DEBUG
     private static let logger = Logger(subsystem: "com.cauco.ai", category: "DocumentGeneration")
-#endif
     let conversationID: UUID
     let onArtifact: (@Sendable (GeneratedArtifact) -> Void)?
     var name: String { "create_document" }

@@ -9,6 +9,11 @@ struct IndexedFragment: Equatable, Identifiable {
     let sourcePath: String?
     let fragmentIndex: Int
     let content: String
+    let relevanceScore: Double
+
+    init(id: Int64, conversationID: UUID, documentID: UUID, filename: String, sourcePath: String?, fragmentIndex: Int, content: String, relevanceScore: Double = 0) {
+        self.id = id; self.conversationID = conversationID; self.documentID = documentID; self.filename = filename; self.sourcePath = sourcePath; self.fragmentIndex = fragmentIndex; self.content = content; self.relevanceScore = relevanceScore
+    }
 }
 
 final class DocumentIndexService {
@@ -35,19 +40,58 @@ final class DocumentIndexService {
     }
     func remove(documentID: UUID, conversationID: UUID) throws { try execute("DELETE FROM fragments_fts WHERE rowid IN (SELECT id FROM fragments WHERE conversation_id='\(escape(conversationID.uuidString))' AND document_id='\(escape(documentID.uuidString))'); DELETE FROM fragments WHERE conversation_id='\(escape(conversationID.uuidString))' AND document_id='\(escape(documentID.uuidString))';") }
     func removeConversation(_ conversationID: UUID) throws { try execute("DELETE FROM fragments_fts WHERE rowid IN (SELECT id FROM fragments WHERE conversation_id='\(escape(conversationID.uuidString))'); DELETE FROM fragments WHERE conversation_id='\(escape(conversationID.uuidString))';") }
-    func search(_ query: String, conversationID: UUID, limit: Int = 8) throws -> [IndexedFragment] {
-        let sql = "SELECT f.id,f.conversation_id,f.document_id,f.filename,f.source_path,f.fragment_index,f.content FROM fragments_fts x JOIN fragments f ON f.id=x.rowid WHERE f.conversation_id=? AND fragments_fts MATCH ? ORDER BY rank LIMIT ?;"
+    func replaceProject(_ attachments: [(ProjectFile, ChatAttachment)], projectID: UUID) throws {
+        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            try removeConversation(projectID)
+            for (file, attachment) in attachments {
+                let value = ChatAttachment(id: attachment.id, filename: file.relativePath, contentType: attachment.contentType, content: attachment.content, archivePath: file.relativePath)
+                for (index, chunk) in Self.chunk(value.content, size: chunkSize).enumerated() { try insert(conversationID: projectID, documentID: value.id, filename: value.filename, sourcePath: value.archivePath, fragmentIndex: index, content: chunk) }
+                try execute("INSERT INTO fragments_fts(rowid, filename, source_path, content) SELECT id, filename, COALESCE(source_path, ''), content FROM fragments WHERE conversation_id = '\(escape(projectID.uuidString))' AND document_id = '\(escape(value.id.uuidString))';")
+            }
+            try execute("COMMIT;")
+        } catch { try? execute("ROLLBACK;"); throw error }
+    }
+    enum ProjectFileRole: String { case production, test, fixture, documentation, configuration, other }
+    static func role(for path: String) -> ProjectFileRole {
+        let lower = path.lowercased()
+        let components = lower.split(separator: "/").map(String.init)
+        if components.contains(where: { ["fixture", "fixtures"].contains($0) }) { return .fixture }
+        let filename = components.last ?? lower
+        if components.contains(where: { ["test", "tests"].contains($0) }) || filename.hasSuffix("tests.swift") || filename.hasSuffix("test.swift") || filename.hasSuffix("_spec.swift") || filename.hasSuffix("_test.py") { return .test }
+        if lower.hasSuffix(".md") || lower.hasSuffix(".rst") || lower.hasSuffix(".txt") { return .documentation }
+        if ["json", "yaml", "yml", "toml", "plist", "xml"].contains(URL(fileURLWithPath: lower).pathExtension) { return .configuration }
+        return .production
+    }
+
+    func search(_ query: String, conversationID: UUID, limit: Int = 8, productionFirst: Bool = false, maxFragmentsPerFile: Int = 2) throws -> [IndexedFragment] {
+        let sql = "SELECT f.id,f.conversation_id,f.document_id,f.filename,f.source_path,f.fragment_index,f.content,x.rank FROM fragments_fts x JOIN fragments f ON f.id=x.rowid WHERE f.conversation_id=? AND fragments_fts MATCH ? ORDER BY rank LIMIT ?;"
         var stmt: OpaquePointer?; guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw error() }; defer { sqlite3_finalize(stmt) }
         let match = Self.effectiveFTSQuery(query)
-        bind(stmt, 1, conversationID.uuidString); bind(stmt, 2, match); sqlite3_bind_int(stmt, 3, Int32(limit))
+        bind(stmt, 1, conversationID.uuidString); bind(stmt, 2, match); sqlite3_bind_int(stmt, 3, Int32(productionFirst ? max(limit * 8, 128) : limit))
         var result: [IndexedFragment] = []
         while true {
             let step = sqlite3_step(stmt)
             if step == SQLITE_DONE { break }
             guard step == SQLITE_ROW else { throw error() }
-            result.append(IndexedFragment(id: sqlite3_column_int64(stmt, 0), conversationID: UUID(uuidString: text(stmt, 1))!, documentID: UUID(uuidString: text(stmt, 2))!, filename: text(stmt, 3), sourcePath: sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : text(stmt, 4), fragmentIndex: Int(sqlite3_column_int(stmt, 5)), content: text(stmt, 6)))
+            result.append(IndexedFragment(id: sqlite3_column_int64(stmt, 0), conversationID: UUID(uuidString: text(stmt, 1))!, documentID: UUID(uuidString: text(stmt, 2))!, filename: text(stmt, 3), sourcePath: sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : text(stmt, 4), fragmentIndex: Int(sqlite3_column_int(stmt, 5)), content: text(stmt, 6), relevanceScore: sqlite3_column_double(stmt, 7)))
         }
-        return result
+        let ordered = productionFirst
+            ? result.sorted { lhs, rhs in
+                let leftRole = Self.role(for: lhs.sourcePath ?? lhs.filename)
+                let rightRole = Self.role(for: rhs.sourcePath ?? rhs.filename)
+                if leftRole != rightRole { return leftRole == .production && rightRole != .production }
+                return lhs.relevanceScore < rhs.relevanceScore
+            }
+            : result
+        var counts: [String: Int] = [:]
+        return ordered.filter { fragment in
+            let key = fragment.sourcePath ?? fragment.filename
+            let count = counts[key, default: 0]
+            guard count < maxFragmentsPerFile else { return false }
+            counts[key] = count + 1
+            return true
+        }
     }
     /// Converts prose into an OR query. FTS tokenization remains responsible for
     /// matching Unicode words and identifier components (including '-' and '_').

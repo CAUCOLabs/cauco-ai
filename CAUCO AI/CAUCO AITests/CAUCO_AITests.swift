@@ -208,10 +208,16 @@ struct CAUCO_AITests {
         try manager.releaseSession(for: conversation)
     }
 
+    @Test func projectOpenDoesNotDisableNormalDocumentGenerationTools() {
+        #expect(ChatViewModel.shouldDisableToolCalling(editorContextPresent: false, explicitProjectGeneration: false) == false)
+        #expect(ChatViewModel.shouldDisableToolCalling(editorContextPresent: true, explicitProjectGeneration: false) == true)
+        #expect(ChatViewModel.shouldDisableToolCalling(editorContextPresent: true, explicitProjectGeneration: true) == false)
+    }
+
     @Test func contextMeasurementUsesCompleteTranscriptAndExplicitReserve() {
         let measurement = ContextMeasurement(transcriptTokens: 3000, historyTokens: 2500, promptTokens: 1200, reservedGenerationTokens: 2048, estimatedSdkMargin: 0, contextSize: 8192)
         #expect(measurement.measuredInputTokens == 4200)
-        #expect(measurement.admittedTokens == 6248)
+        #expect(measurement.admittedTokens == 6504)
         #expect(measurement.fits)
         #expect(measurement.transcriptTokens > measurement.historyTokens)
     }

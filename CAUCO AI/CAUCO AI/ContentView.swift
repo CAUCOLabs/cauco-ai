@@ -3,8 +3,10 @@ import SwiftData
 import UniformTypeIdentifiers
 import AppKit
 import PDFKit
+import os
 
 struct ContentView: View {
+    private static let sendLogger = Logger(subsystem: "com.cauco.ai", category: "EditorSend")
     @State private var viewModel: ChatViewModel
     let settings: AppSettings
 
@@ -14,9 +16,15 @@ struct ContentView: View {
     @State private var showingRename = false
     @State private var renameText = ""
     @State private var showingFileImporter = false
+    @State private var showingProjectImporter = false
     @State private var pasteMonitor: Any?
     @State private var previewArtifact: GeneratedArtifact?
     @State private var saveError: Error?
+    @StateObject private var vscodeIntegration = VSCodeIntegrationService()
+    @State private var editorContextAttached = false
+    @State private var editorContextIdentity: String?
+    @State private var isRefreshingEditorContext = false
+    @State private var showingVSCodePopover = false
     init(modelContext: ModelContext, settings: AppSettings, sessionManager: FoundationModelSessionManager) {
         self.settings = settings
         let viewModel = ChatViewModel(modelContext: modelContext, sessionManager: sessionManager)
@@ -85,7 +93,7 @@ struct ContentView: View {
                         }
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture { viewModel.selectConversation(conversation.id) }
+                    .onTapGesture { editorContextAttached = false; editorContextIdentity = nil; viewModel.selectConversation(conversation.id) }
                     .padding(.vertical, 3)
                     .listRowBackground(
                         conversation.id == viewModel.conversationID
@@ -100,7 +108,7 @@ struct ContentView: View {
         .navigationTitle("CAUCO AI")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { viewModel.newConversation() } label: {
+                Button { editorContextAttached = false; editorContextIdentity = nil; viewModel.newConversation() } label: {
                     Image(systemName: "square.and.pencil")
                 }
                 .disabled(viewModel.isGenerating)
@@ -111,22 +119,34 @@ struct ContentView: View {
 
     private var chatPanel: some View {
         VStack(spacing: 0) {
-            HStack {
-                Spacer()
-
-                Circle()
-                    .fill(viewModel.isModelAvailable ? Color.green : Color.red)
-                    .frame(width: 8, height: 8)
-
-                Text(viewModel.isModelAvailable ? "Local model ready" : "Local model unavailable")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if let contextUsageText = viewModel.contextUsageText {
-                    Text(contextUsageText)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Menu {
+                    Button("Open Project Folder") { showingProjectImporter = true }
+                    if viewModel.projectWorkspace != nil {
+                        Button("Refresh Project") { viewModel.refreshProject() }
+                        if let status = viewModel.projectStatus { Text(status) }
+                        Divider()
+                        Button("Close Project", role: .destructive) { viewModel.closeProject() }
+                    }
+                } label: {
+                    Label(viewModel.projectWorkspace?.root.lastPathComponent ?? "No project", systemImage: "folder")
+                        .font(.headline)
+                        .lineLimit(1)
                 }
+                .menuStyle(.borderlessButton)
+                .help("Project management")
+                Spacer()
+                Button { showingVSCodePopover.toggle() } label: {
+                    Label(vscodeIntegration.context == nil ? "VS Code" : "VS Code connected", systemImage: "curlybraces.square")
+                        .font(.caption)
+                        .foregroundStyle(vscodeIntegration.context == nil ? .secondary : .primary)
+                }
+                .buttonStyle(.borderless)
+                .help("VS Code connection")
+                .popover(isPresented: $showingVSCodePopover, arrowEdge: .top) { vscodePopover }
+                Label(viewModel.isModelAvailable ? "Local model" : "Model unavailable", systemImage: viewModel.isModelAvailable ? "circle.fill" : "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(viewModel.isModelAvailable ? Color.secondary : Color.orange)
                 if viewModel.isGenerating, let toolActivityText = viewModel.toolActivityText {
                     Label(toolActivityText, systemImage: "function")
                         .font(.caption2)
@@ -233,6 +253,26 @@ struct ContentView: View {
 
     }
 
+    private func submitMessage() {
+        Self.sendLogger.info("submit entered attached=\(self.editorContextAttached, privacy: .public) refreshing=\(self.isRefreshingEditorContext, privacy: .public) promptEmpty=\(self.viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, privacy: .public)")
+        guard editorContextAttached else { viewModel.sendMessage(); return }
+        guard !isRefreshingEditorContext else { Self.sendLogger.info("submit blocked refreshing=true"); return }
+        guard let attachedIdentity = editorContextIdentity, let current = vscodeIntegration.context,
+              attachedIdentity == editorIdentity(current) else {
+            Self.sendLogger.error("submit identity validation failed attachedPresent=\(self.editorContextIdentity != nil, privacy: .public) currentPresent=\(self.vscodeIntegration.context != nil, privacy: .public)")
+            viewModel.errorMessage = "The VS Code document or selection changed. Remove and attach the current context again."
+            return
+        }
+        Self.sendLogger.info("submit identity validated")
+        Self.sendLogger.info("send lock acquired; entering ChatViewModel.sendMessage")
+        viewModel.sendMessage(editorContext: current)
+        Self.sendLogger.info("send lock released")
+    }
+
+    private func editorIdentity(_ context: VSCodeContext) -> String {
+        "\(context.workspaceRoot)|\(context.filePath ?? "(untitled)")|\(context.selection.isEmpty ? "document" : "selection")"
+    }
+
     @ViewBuilder private func artifactCards(_ artifacts: [GeneratedArtifact]) -> some View {
         VStack(alignment: .leading, spacing: 6) { ForEach(artifacts) { artifact in
             HStack { Button { previewArtifact = artifact } label: { HStack { Image(systemName: artifact.format == "pdf" ? "doc.richtext" : artifact.format == "zip" ? "archivebox" : "doc.text"); VStack(alignment: .leading) { Text(artifact.displayFilename).font(.caption).fontWeight(.semibold); Text("\(artifact.format.uppercased()) · \(artifact.byteCount) bytes").font(.caption2).foregroundStyle(.secondary) }; Spacer() } }.buttonStyle(.plain).help("Preview \(artifact.displayFilename)"); Button("Open") { NSWorkspace.shared.open(URL(fileURLWithPath: artifact.localPath)) }.buttonStyle(.borderless).help("Open with the associated application"); if GeneratedArtifactContentRecovery.supports(format: artifact.format) { Button("Revise") { viewModel.selectArtifactForEditing(artifact) }.buttonStyle(.borderless).help("Revise \(artifact.displayFilename) in chat") }; Button("Save As") { saveArtifact(artifact) }.buttonStyle(.borderless).help("Save a copy of \(artifact.displayFilename)") }
@@ -251,6 +291,14 @@ struct ContentView: View {
                         .accessibilityLabel("Selected artifact \(artifact.displayFilename) for revision")
                 }
                 if !viewModel.pendingAttachments.isEmpty { attachmentLabels(viewModel.pendingAttachments, removable: true) }
+                if editorContextAttached, let context = vscodeIntegration.context {
+                    HStack {
+                        Image(systemName: context.selection.isEmpty ? "doc.text" : "text.quote")
+                        Text("VS Code · \(context.filePath?.split(separator: "/").last.map(String.init) ?? "untitled") · \(context.language ?? "unknown")").font(.caption).lineLimit(1)
+                        Spacer(); Text(context.selection.isEmpty ? "document" : "selection").font(.caption2).foregroundStyle(.secondary)
+                        Button { editorContextAttached = false; editorContextIdentity = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("Remove VS Code context")
+                    }.padding(8).background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                }
                 ForEach(viewModel.attachmentGroups) { group in
                     DisclosureGroup("\(group.sourceName) · \(group.attachments.count) documents") {
                         HStack { Text("Document hierarchy").font(.caption).foregroundStyle(.secondary); Spacer(); Button("Remove", role: .destructive) { viewModel.removeAttachmentGroup(group.id) }.buttonStyle(.borderless) }
@@ -269,7 +317,7 @@ struct ContentView: View {
                 .lineLimit(2...8)
                 .onChange(of: viewModel.prompt) { viewModel.convertLongPromptIfNeeded() }
                 .onSubmit {
-                    viewModel.sendMessage()
+                    submitMessage()
                 }
 
                 HStack {
@@ -279,10 +327,19 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .disabled(viewModel.isGenerating)
                     .help("Attach files")
+                    if let context = vscodeIntegration.context, !editorContextAttached {
+                        Button { attachVSCodeContext() } label: {
+                            Image(systemName: "curlybraces.square")
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(viewModel.isGenerating)
+                        .help(context.selection.isEmpty ? "Attach VS Code document" : "Attach VS Code selection")
+                        .accessibilityLabel(context.selection.isEmpty ? "Attach VS Code document" : "Attach VS Code selection")
+                    }
                     Spacer()
 
                     Button {
-                        viewModel.sendMessage()
+                        submitMessage()
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 30))
@@ -310,6 +367,7 @@ struct ContentView: View {
                     .strokeBorder(.secondary.opacity(0.2))
             }
 
+            contextIndicator
             Text("Powered by Apple Foundation Models")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -320,6 +378,10 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
         .fileImporter(isPresented: $showingFileImporter, allowedContentTypes: [.pdf, .plainText, .json, .xml, .commaSeparatedText, .sourceCode, .html, .rtf, .zip, .data], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { viewModel.addAttachments(from: urls) }
+            if case .failure(let error) = result { viewModel.errorMessage = error.localizedDescription }
+        }
+        .fileImporter(isPresented: $showingProjectImporter, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            if case .success(let urls) = result, let url = urls.first { viewModel.openProjectFolder(url) }
             if case .failure(let error) = result { viewModel.errorMessage = error.localizedDescription }
         }
         .dropDestination(for: URL.self) { urls, _ in
@@ -351,6 +413,79 @@ struct ContentView: View {
         }
         .onDisappear {
             if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor); self.pasteMonitor = nil }
+        }
+        .onChange(of: vscodeIntegration.context) { _, context in
+            if context == nil { editorContextAttached = false; editorContextIdentity = nil }
+        }
+    }
+
+    private var vscodePopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("VS Code", systemImage: "curlybraces.square").font(.headline)
+            Label(vscodeIntegration.status, systemImage: vscodeIntegration.context == nil ? "circle" : "checkmark.circle.fill")
+                .foregroundStyle(vscodeIntegration.context == nil ? Color.secondary : Color.green)
+            if let context = vscodeIntegration.context {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(context.workspaceName).font(.caption).fontWeight(.semibold)
+                    Text(context.filePath ?? "No active file").font(.caption).foregroundStyle(.secondary)
+                    Text(context.language ?? "Unknown language").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                if vscodeIntegration.context == nil { Button("Connect") { vscodeIntegration.connectAutomatically() } }
+                else { Button("Disconnect", role: .destructive) { vscodeIntegration.stop() } }
+                Button("Refresh context") { refreshVSCodeContext() }.disabled(vscodeIntegration.context == nil || isRefreshingEditorContext)
+            }
+            Button("Open VS Code") { vscodeIntegration.connectAutomatically() }
+            DisclosureGroup("Advanced pairing") {
+                if !vscodeIntegration.pairingCode.isEmpty {
+                    HStack { Text(vscodeIntegration.pairingCode).font(.caption2).textSelection(.enabled); Button("Copy") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(vscodeIntegration.pairingCode, forType: .string) }.buttonStyle(.borderless) }
+                } else { Text("Pairing details appear when a connection is started.").font(.caption2).foregroundStyle(.secondary) }
+            }
+        }.padding(16).frame(width: 300)
+    }
+
+    private func attachVSCodeContext() {
+        guard !isRefreshingEditorContext else { return }
+        isRefreshingEditorContext = true
+        Task { @MainActor in
+            defer { isRefreshingEditorContext = false }
+            do {
+                let fresh = try await vscodeIntegration.requestFreshContext()
+                editorContextAttached = true
+                editorContextIdentity = editorIdentity(fresh)
+            } catch {
+                viewModel.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func refreshVSCodeContext() {
+        guard !isRefreshingEditorContext else { return }
+        isRefreshingEditorContext = true
+        Task { @MainActor in
+            defer { isRefreshingEditorContext = false }
+            do {
+                _ = try await vscodeIntegration.requestFreshContext()
+            } catch {
+                viewModel.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private var contextIndicator: some View {
+        Group {
+            if let text = viewModel.contextUsageText {
+                let values = text.split(separator: "/").compactMap({ Int($0.filter(\.isNumber)) })
+                if values.count == 2 {
+                let fraction = min(1, Double(values[0]) / Double(max(1, values[1])))
+                ProgressView(value: fraction)
+                    .frame(width: 110)
+                    .tint(fraction > 0.9 ? .orange : .accentColor)
+                    .help("Context usage: \(values[0]) of \(values[1]) tokens")
+                    .accessibilityLabel("Context usage \(values[0]) of \(values[1]) tokens")
+                }
+            }
         }
     }
 

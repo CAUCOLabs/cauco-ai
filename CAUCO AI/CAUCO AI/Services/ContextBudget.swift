@@ -23,7 +23,11 @@ struct ContextMeasurement: Equatable {
     let estimatedSdkMargin: Int
     let contextSize: Int
 
+    /// Headroom for tool schemas, delimiters and SDK serialization that are not
+    /// represented in the public prompt token count.
+    static let sdkToolOverhead = 256
+
     var measuredInputTokens: Int { transcriptTokens + promptTokens }
-    var admittedTokens: Int { measuredInputTokens + reservedGenerationTokens + estimatedSdkMargin }
+    var admittedTokens: Int { measuredInputTokens + reservedGenerationTokens + max(estimatedSdkMargin, Self.sdkToolOverhead) }
     var fits: Bool { admittedTokens <= contextSize }
 }

@@ -1,0 +1,9 @@
+{
+  "name": "cauco-local-context",
+  "displayName": "CAUCO AI Local Context",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.80.0" },
+  "activationEvents": ["onCommand:cauco.connect", "onStartupFinished", "onUri"],
+  "main": "extension.js",
+  "contributes": { "commands": [{ "command": "cauco.connect", "title": "CAUCO AI: Connect Local Context" }, { "command": "cauco.disconnect", "title": "CAUCO AI: Disconnect Local Context" }] }
+}

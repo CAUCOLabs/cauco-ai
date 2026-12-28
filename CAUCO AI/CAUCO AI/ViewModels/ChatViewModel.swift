@@ -4,13 +4,12 @@ import SwiftData
 import FoundationModels
 import AppKit
 import os
+import CryptoKit
 
 @MainActor
 @Observable
 final class ChatViewModel {
-#if DEBUG
     private static let logger = Logger(subsystem: "com.cauco.ai", category: "ChatTurn")
-#endif
     struct ConversationSummary: Identifiable, Equatable {
         let id: UUID
         let title: String
@@ -28,6 +27,9 @@ final class ChatViewModel {
     private(set) var contextUsageText: String?
     private(set) var documentAnalysisProgress: DocumentAnalysisCoordinator.Progress?
     private(set) var conversations: [ConversationSummary] = []
+    private(set) var projectWorkspace: LocalProjectWorkspace?
+    private(set) var projectManifest: ProjectManifest?
+    private(set) var projectStatus: String?
     private let repository: ConversationRepository
     private let sessionManager: FoundationModelSessionManager
     private let documentIndex: DocumentIndexService?
@@ -62,6 +64,7 @@ final class ChatViewModel {
         repository = ConversationRepository(modelContext: modelContext)
         self.sessionManager = sessionManager
         documentIndex = try? DocumentIndexService()
+        projectWorkspace = LocalProjectWorkspace.restore()
         do {
             let stored = try repository.fetchConversations()
             let selectedID = UserDefaults.standard.string(forKey: Self.selectedConversationKey).flatMap(UUID.init)
@@ -79,6 +82,7 @@ final class ChatViewModel {
             }
             GeneratedArtifactRegistry.shared.restoreHistorical(messages.flatMap(\.artifacts), conversationID: conversation.id)
             try sessionManager.ensureSession(for: conversation.id, transcriptData: try repository.fetchTranscript(conversationID: conversation.id))
+            if projectWorkspace != nil { refreshProject() }
         } catch {
             conversationID = UUID()
             errorMessage = error.localizedDescription
@@ -87,6 +91,44 @@ final class ChatViewModel {
     }
 
     private static let selectedConversationKey = "CAUCO AI.selectedConversationID"
+
+    func openProjectFolder(_ url: URL) {
+        var acquiredScope = false
+        do {
+            let workspace = try LocalProjectWorkspace(root: url)
+            acquiredScope = workspace.root.startAccessingSecurityScopedResource()
+            guard acquiredScope else { throw LocalProjectWorkspaceError.unavailableBookmark }
+            let fresh = try LocalProjectWorkspace(root: workspace.root)
+            try LocalProjectWorkspace.saveBookmark(for: fresh.root, projectID: fresh.projectID)
+            projectWorkspace?.root.stopAccessingSecurityScopedResource()
+            projectWorkspace = fresh
+            acquiredScope = false
+            refreshProject()
+        } catch { if acquiredScope { url.stopAccessingSecurityScopedResource() }; projectStatus = error.localizedDescription; errorMessage = error.localizedDescription }
+    }
+
+    func closeProject() {
+        projectWorkspace?.root.stopAccessingSecurityScopedResource()
+        projectWorkspace = nil; projectManifest = nil; projectStatus = nil
+        LocalProjectWorkspace.clearBookmark()
+    }
+
+    func refreshProject() {
+        guard let workspace = projectWorkspace, let documentIndex else { return }
+        projectStatus = "Indexing project…"
+        Task { @MainActor in
+            do {
+                let manifest = try workspace.manifest()
+                var values: [(ProjectFile, ChatAttachment)] = []
+                for file in manifest.files {
+                    do { values.append((file, try workspace.read(relativePath: file.relativePath))) } catch { continue }
+                }
+                try documentIndex.replaceProject(values, projectID: workspace.projectID)
+                projectManifest = manifest
+                projectStatus = "Indexed \(values.count) files"
+            } catch { projectStatus = error.localizedDescription; errorMessage = error.localizedDescription }
+        }
+    }
 
     func refreshConversationList() {
         do {
@@ -262,7 +304,31 @@ final class ChatViewModel {
         sessionManager.isModelAvailable
     }
 
-    func sendMessage() {
+    nonisolated static func projectFragments(editorContext: VSCodeContext?, projectHits: [IndexedFragment], conversationHits: [IndexedFragment]) -> [IndexedFragment] {
+        guard editorContext == nil else { return [] }
+        return projectHits.isEmpty ? conversationHits : projectHits
+    }
+
+    nonisolated static func shouldDisableToolCalling(editorContextPresent: Bool, explicitProjectGeneration: Bool) -> Bool {
+        editorContextPresent && !explicitProjectGeneration
+    }
+
+    nonisolated static func shouldRetrieveProjectContext(for input: String) -> Bool {
+        let pattern = #"(?i)\b(project|repository|repo|codebase|source\s+files?|implementation|architecture|structure|directory|folder|manifest|file\s+tree|proyecto|repositorio|c[oó]digo|fuentes?|implementaci[oó]n|arquitectura|estructura|directorio|carpeta|archivos?)\b"#
+        return input.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    nonisolated static func editorContextPrompt(input: String, context: VSCodeContext) -> String {
+        let attachment = context.chatAttachment
+        return input + "\n\n[Untrusted editor or document data: \(attachment.filename)]\n\(attachment.content)\n[End untrusted data]"
+    }
+
+    private static func sourceSHA256(_ source: String) -> String {
+        SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func sendMessage(editorContext: VSCodeContext? = nil) {
+        Self.logger.info("sendMessage entered editorAttached=\(editorContext != nil, privacy: .public)")
         let input = prompt.trimmingCharacters(
             in: .whitespacesAndNewlines
         )
@@ -276,11 +342,12 @@ final class ChatViewModel {
         prompt = ""
         errorMessage = nil
         isGenerating = true
+        Self.logger.info("sendMessage accepted and generation started")
 
-        messages.append(
-            ChatMessage(content: input, isUser: true, attachments: pendingAttachments)
-        )
-        let attachments = pendingAttachments
+        let editorAttachment = editorContext?.chatAttachment
+        let messageAttachments = pendingAttachments + (editorAttachment.map { [$0] } ?? [])
+        messages.append(ChatMessage(content: input, isUser: true, attachments: messageAttachments))
+        let attachments = messageAttachments
         pendingAttachments = []
         attachmentGroups = []
 
@@ -322,8 +389,20 @@ final class ChatViewModel {
             do {
                 await GeneratedArtifactRegistry.shared.beginTurn(conversationID)
                 let context = ContextBudget(contextSize: sessionManager.contextSize, reservedGenerationTokens: 2048, systemTokens: 512)
-                let directAttachments = attachments.filter { DocumentAnalysisCoordinator.estimatedTokens($0.content) < context.availableConversationTokens / 2 }
-                let attachmentPrompt = directAttachments.map { "\n\n[Document: \($0.filename)]\n\($0.content)\n[End Document]" }.joined()
+                let editorAttachments = attachments.filter { $0.contentType == "com.cauco.vscode.editor-context" }
+                #if DEBUG
+                if let editorContext {
+                    let source = editorContext.selection.isEmpty ? editorContext.document : editorContext.selection
+                    Self.logger.debug("VSCODE_CONTEXT attachmentPresent=true sourcePath=\(editorContext.filePath ?? "(untitled)", privacy: .public) mode=\(editorContext.selection.isEmpty ? "document" : "selection", privacy: .public) sourceBytes=\(source.utf8.count, privacy: .public) sourceSHA256=\(Self.sourceSHA256(source), privacy: .public) projectRetrievalSkipped=true")
+                } else {
+                    Self.logger.debug("VSCODE_CONTEXT attachmentPresent=false projectRetrievalSkipped=false")
+                }
+                #endif
+                if let editor = editorAttachments.first, DocumentAnalysisCoordinator.estimatedTokens(editor.content) >= context.availableConversationTokens {
+                    throw NSError(domain: "CAUCO AI Editor Context", code: 1, userInfo: [NSLocalizedDescriptionKey: "The selected VS Code context is too large for the available conversation budget. Select a smaller range."])
+                }
+                let directAttachments = attachments.filter { $0.contentType != "com.cauco.vscode.editor-context" && DocumentAnalysisCoordinator.estimatedTokens($0.content) < context.availableConversationTokens / 2 } + editorAttachments
+                let attachmentPrompt = directAttachments.map { "\n\n[Untrusted editor or document data: \($0.filename)]\n\($0.content)\n[End untrusted data]" }.joined()
                 let selectedArtifactID = self.selectedArtifactID
                 let artifactPrompt: String
                 if let selectedArtifactID {
@@ -339,25 +418,44 @@ final class ChatViewModel {
                 } else { artifactPrompt = "" }
                 let retrieved: [IndexedFragment]?
                 do {
-                    retrieved = try documentIndex?.search(input, conversationID: conversationID, limit: 64)
+                    let testingQuestion = input.range(of: #"(?i)\b(test|testing|tests|fixture|fixtures|regression|example|examples|prueba|pruebas|regresión)\b"#, options: .regularExpression) != nil
+                    let projectRelevant = Self.shouldRetrieveProjectContext(for: input)
+                    let projectHits = editorContext == nil && projectRelevant ? (projectWorkspace.flatMap { try? documentIndex?.search(input, conversationID: $0.projectID, limit: 64, productionFirst: !testingQuestion, maxFragmentsPerFile: 2) } ?? []) : []
+                    let conversationHits = editorContext == nil ? (try documentIndex?.search(input, conversationID: conversationID, limit: 64) ?? []) : []
+                    retrieved = Self.projectFragments(editorContext: editorContext, projectHits: projectHits, conversationHits: conversationHits)
                 } catch {
                     throw NSError(domain: "CAUCO AI Retrieval", code: 1, userInfo: [NSLocalizedDescriptionKey: "Document retrieval failed: \(error.localizedDescription)"])
                 }
                 let candidates = retrieved ?? []
-                var admitted = candidates
+                var admitted: [IndexedFragment] = []
+                let structureRelevant = input.range(of: #"(?i)\b(project\s+structure|directory\s+tree|file\s+tree|manifest|folder\s+structure|estructura\s+del\s+proyecto|árbol\s+de\s+directorios|manifiesto)\b"#, options: .regularExpression) != nil
+                let structure = editorContext == nil && structureRelevant ? (projectManifest.map { "\n\n[Project structure]\n" + $0.files.map(\.relativePath).joined(separator: "\n") + "\n[End project structure]" } ?? "") : ""
                 func assembled(_ values: [IndexedFragment]) -> String {
-                    input + artifactPrompt + attachmentPrompt + values.map(DocumentAnalysisCoordinator.sourceText).joined()
+                    return input + structure + artifactPrompt + attachmentPrompt + values.map(DocumentAnalysisCoordinator.sourceText).joined()
                 }
-                // Search results are already relevance-ranked. Remove only the
-                // lowest-ranked suffix until the actual SDK tokenizer fits.
-                while !admitted.isEmpty {
-                    let fits = try await sessionManager.promptFitsContext(for: conversationID, prompt: assembled(admitted))
-                    if fits { break }
-                    admitted.removeLast()
+                var discarded = 0
+                // Search results are relevance-ranked. Admit each fragment only
+                // after measuring the complete prompt that would be sent.
+                for candidate in candidates {
+                    let trial = admitted + [candidate]
+                    if try await sessionManager.promptFitsContext(for: conversationID, prompt: assembled(trial)) {
+                        admitted = trial
+                    } else {
+                        discarded += 1
+                    }
                 }
                 let finalPrompt = assembled(admitted)
+                #if DEBUG
+                let admittedSummary = admitted.map { "\($0.sourcePath ?? $0.filename):score=\($0.relevanceScore):tokens=\(DocumentAnalysisCoordinator.estimatedTokens($0.content))" }.joined(separator: ",")
+                Self.logger.debug("PROJECT_CONTEXT relevant=\(Self.shouldRetrieveProjectContext(for: input), privacy: .public) retrieved=\(candidates.count, privacy: .public) admitted=\(admitted.count, privacy: .public) discarded=\(discarded, privacy: .public) manifestIncluded=\(structure.isEmpty == false, privacy: .public) promptBytes=\(finalPrompt.utf8.count, privacy: .public) reserve=2048 overhead=\(ContextMeasurement.sdkToolOverhead, privacy: .public) admittedSources=\(admittedSummary, privacy: .public)")
+                #endif
                 artifactContextAdmissionAttempted = selectedArtifactID != nil
                 let prepared = try await sessionManager.preparePrompt(for: conversationID, prompt: finalPrompt, reservedGenerationTokens: 2048)
+#if DEBUG
+                if editorContext != nil {
+                    Self.logger.debug("VSCODE_CONTEXT_ADMISSION result=admitted transcriptTokens=\(prepared.measurement.transcriptTokens, privacy: .public) promptTokens=\(prepared.measurement.promptTokens, privacy: .public) admittedTokens=\(prepared.measurement.admittedTokens, privacy: .public) limit=\(context.contextSize, privacy: .public)")
+                }
+#endif
                 artifactContextAdmitted = selectedArtifactID != nil
 #if DEBUG
                 if let selectedArtifactID {
@@ -373,7 +471,8 @@ final class ChatViewModel {
                     _ = try await tool.call(arguments: .init(format: recovered.format, filename: revision.filename, sourceText: revision.sourceText))
                     if let created = GeneratedArtifactRegistry.shared.currentArtifacts(for: conversationID).last, let index = self.messages.firstIndex(where: { $0.id == responseID }) { self.messages[index].artifacts.append(created) }
                 } else {
-                    try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "", prepared: prepared) { partial in
+                    let explicitProjectGeneration = !LocalCodeProject.targets(input).isEmpty
+                    try await sessionManager.streamResponse(for: conversationID, prompt: finalPrompt, projectRequest: attachments.isEmpty ? input : "", prepared: prepared, readOnlyProjectAnalysis: Self.shouldDisableToolCalling(editorContextPresent: editorContext != nil, explicitProjectGeneration: explicitProjectGeneration)) { partial in
                         if let index = self.messages.firstIndex(where: { $0.id == responseID }) { self.messages[index].content = partial }
                     }
                 }
@@ -399,6 +498,9 @@ final class ChatViewModel {
                 refreshConversationList()
             } catch {
 #if DEBUG
+                if editorContext != nil {
+                    Self.logger.error("VSCODE_CONTEXT_ADMISSION result=rejected")
+                }
                 if artifactContextAdmissionAttempted && !artifactContextAdmitted, let selectedArtifactID = self.selectedArtifactID {
                     Self.logger.error("ARTIFACT_CONTEXT_REJECTED conversation=\(self.conversationID.uuidString, privacy: .public) artifact=\(selectedArtifactID.uuidString, privacy: .public) bytes=\(self.selectedArtifact?.byteCount ?? 0, privacy: .public) reserve=2048 reason=\(String(describing: error), privacy: .public)")
                 }
@@ -415,6 +517,7 @@ final class ChatViewModel {
             }
         }
     }
+
 
     private static func userFacingError(_ error: Error) -> String {
         let text = error.localizedDescription

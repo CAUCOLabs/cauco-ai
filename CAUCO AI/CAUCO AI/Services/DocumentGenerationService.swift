@@ -50,9 +50,7 @@ enum DocumentGenerationError: Error, LocalizedError { case unsafeFilename, unsup
 }
 
 struct DocumentGenerationService {
-#if DEBUG
     private static let logger = Logger(subsystem: "com.cauco.ai", category: "DocumentGeneration")
-#endif
     static let maxBytes = 10_000_000
     let root: URL
     init(conversationID: UUID) throws { root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("CAUCO AI/generated/\(conversationID.uuidString)"); try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }

@@ -291,7 +291,7 @@ final class FoundationModelSessionManager {
         return true
     }
 
-    func streamResponse(for conversationID: UUID, prompt: String, projectRequest: String = "", prepared: PreparedPrompt? = nil, onPartial: @escaping (String) -> Void) async throws {
+    func streamResponse(for conversationID: UUID, prompt: String, projectRequest: String = "", prepared: PreparedPrompt? = nil, readOnlyProjectAnalysis: Bool = false, onPartial: @escaping (String) -> Void) async throws {
         let session = try requireSession(for: conversationID)
         guard activeGenerations.insert(conversationID).inserted else {
             throw FoundationModelSessionManagerError.sessionBusy(conversationID)
@@ -316,7 +316,9 @@ final class FoundationModelSessionManager {
             return
         }
         let admitted = try await preparedPrompt(for: conversationID, prompt: prompt, prepared: prepared)
-        let options = GenerationOptions(temperature: settings.temperature, maximumResponseTokens: nil)
+        let options = readOnlyProjectAnalysis
+            ? GenerationOptions(temperature: settings.temperature, maximumResponseTokens: 2048, toolCallingMode: .disallowed)
+            : GenerationOptions(temperature: settings.temperature, maximumResponseTokens: nil)
         for try await partial in session.streamResponse(to: admitted.prompt, options: options) { onPartial(partial.content) }
     }
 
@@ -373,7 +375,7 @@ final class FoundationModelSessionManager {
             historyTokens: try await model.tokenCount(for: session.transcript.history),
             promptTokens: try await model.tokenCount(for: Prompt(prompt)),
             reservedGenerationTokens: reservedGenerationTokens,
-            estimatedSdkMargin: 0,
+            estimatedSdkMargin: ContextMeasurement.sdkToolOverhead,
             contextSize: contextSize)
     }
 
@@ -389,7 +391,7 @@ final class FoundationModelSessionManager {
         let session = try requireSession(for: conversationID)
         let measurement = try await measureContext(session: session, prompt: prompt, reservedGenerationTokens: reservedGenerationTokens)
         let promptTokens = measurement.promptTokens
-        let available = contextSize - reservedGenerationTokens - promptTokens
+        let available = contextSize - reservedGenerationTokens - promptTokens - max(measurement.estimatedSdkMargin, ContextMeasurement.sdkToolOverhead)
         guard available > 0 else { throw FoundationModelSessionManagerError.promptExceedsContextLimit(promptTokens, contextSize - reservedGenerationTokens) }
         let entries = Array(session.transcript)
         let beforeTokens = measurement.transcriptTokens
