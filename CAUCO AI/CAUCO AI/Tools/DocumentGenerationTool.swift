@@ -8,6 +8,22 @@ struct DocumentGenerationTool: Tool {
     let onArtifact: (@Sendable (GeneratedArtifact) -> Void)?
     var name: String { "create_document" }
     var description: String { "Create one local CSV, TSV, PDF, TXT, Markdown (MD), Python (PY), TypeScript (TS), HTML, XML, RTF, JSON or ZIP file per invocation. For Python and TypeScript, generate complete executable source code implementing every requested requirement. Before submitting sourceText, self-check syntax, declared names, types, validation, error handling and dependency constraints. Never replace implementation with comments, a plan, a summary or placeholders. After successful creation, do not repeat, preview or reproduce the file contents in the assistant response; the artifact card provides Open and Save As. When the user requests a specific XML hierarchy, always use the structured xml object with rootName, namespaceDeclarations and ordered nodes; never substitute the legacy narrative XML structure. For ZIP archives, package only existing successfully generated artifacts. Generate all requested source documents before requesting their ZIP archive. Preserve the requested filename, title and content. Never create scripts or access arbitrary paths." }
+    static func normalizedPDFAlignments(_ alignments: [String], columnCount: Int) -> [String] {
+        guard !alignments.isEmpty,
+              alignments.count == columnCount,
+              alignments.allSatisfy({ ["left", "center", "right"].contains($0.lowercased()) }) else { return [] }
+        return alignments
+    }
+    private static func normalizedPDFTable(_ table: DocumentGenerationTable, location: String, index: Int) -> DocumentGenerationTable {
+        let normalized = normalizedPDFAlignments(table.alignments, columnCount: table.columns.count)
+#if DEBUG
+        if table.alignments != normalized {
+            let reason = table.alignments.isEmpty ? "omitted" : (table.alignments.count == table.columns.count ? "unknown-value" : "count-mismatch")
+            Self.logger.debug("PDF_ALIGNMENT_NORMALIZED location=\(location, privacy: .public) index=\(index, privacy: .public) columnCount=\(table.columns.count, privacy: .public) inputCount=\(table.alignments.count, privacy: .public) outputCount=\(normalized.count, privacy: .public) reason=\(reason, privacy: .public)")
+        }
+#endif
+        return DocumentGenerationTable(columns: table.columns, rows: table.rows, alignments: normalized)
+    }
     func call(arguments: DocumentGenerationArguments) async throws -> String {
         let invocationID = UUID().uuidString
 #if DEBUG
@@ -82,13 +98,20 @@ struct DocumentGenerationTool: Tool {
             guard sourceTextHasContent || titleHasContent || !sections.isEmpty else { throw DocumentGenerationError.invalidSpec("Plain text content is empty") }
         } else if ["markdown", "md", "pdf", "rtf"].contains(format) {
             let emptySections = sections.filter { $0.heading.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            let contentlessSections = sections.filter { $0.paragraphs.isEmpty && $0.bullets.isEmpty }
+            let contentlessSections = sections.filter { $0.paragraphs.isEmpty && $0.bullets.isEmpty && $0.tables.isEmpty }
             let genericSections = sections.filter { $0.heading.lowercased().hasPrefix("section ") }
             let valid = !sections.isEmpty && emptySections.isEmpty && contentlessSections.isEmpty && genericSections.isEmpty
 #if DEBUG
             if !valid { Self.logger.error("VALIDATION_FAIL invocation=\(invocationID, privacy: .public) narrativeEmpty=\(sections.isEmpty, privacy: .public) emptyHeadingCount=\(emptySections.count, privacy: .public) contentlessCount=\(contentlessSections.count, privacy: .public) genericHeadingCount=\(genericSections.count, privacy: .public)") }
 #endif
             guard valid else { throw DocumentGenerationError.invalidSpec("Narrative sections are incomplete") }
+        }
+        if format == "pdf" {
+            sections = sections.map { section in
+                GeneratedSection(heading: section.heading, paragraphs: section.paragraphs, bullets: section.bullets, tables: section.tables.enumerated().map { tableIndex, table in
+                    DocumentGenerationTool.normalizedPDFTable(DocumentGenerationTable(columns: table.columns, rows: table.rows, alignments: table.alignments), location: "section", index: tableIndex)
+                }.map { GeneratedTable(columns: $0.columns, rows: $0.rows, alignments: $0.alignments) })
+            }
         }
         if format == "html" {
             let html = arguments.html
@@ -111,15 +134,14 @@ struct DocumentGenerationTool: Tool {
                       table.columns.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
                       table.rows.allSatisfy({ $0.count == table.columns.count }) else { throw DocumentGenerationError.invalidSpec("table structure") }
             }
-            let tables = try arguments.tables.map { table -> GeneratedTable in
+            let tables = try arguments.tables.enumerated().map { tableIndex, table -> GeneratedTable in
                 guard !table.columns.isEmpty,
                       table.columns.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
                       table.rows.allSatisfy({ $0.count == table.columns.count }) else {
                     throw DocumentGenerationError.invalidSpec("table structure")
                 }
-                guard table.alignments.isEmpty || table.alignments.count == table.columns.count,
-                      table.alignments.allSatisfy({ ["left", "center", "right"].contains($0.lowercased()) }) else { throw DocumentGenerationError.invalidSpec("table alignment") }
-                return GeneratedTable(columns: table.columns, rows: table.rows, alignments: table.alignments)
+                let normalized = DocumentGenerationTool.normalizedPDFTable(table, location: "top-level", index: tableIndex)
+                return GeneratedTable(columns: normalized.columns, rows: normalized.rows, alignments: normalized.alignments)
             }
             artifact = try service.generatePDF(NarrativeDocumentSpec(title: arguments.title, format: "pdf", sections: sections, tables: tables, suggestedFilename: filename, subtitle: arguments.subtitle))
         case "html":

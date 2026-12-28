@@ -63,3 +63,10 @@ fastlane/test_output
 
 # Generated distribution artifacts
 /dist/
+
+# Local OS and runtime artifacts
+.DS_Store
+*.sqlite
+*.sqlite-*
+*.db
+*.log

@@ -573,7 +573,8 @@ struct CAUCO_AITests {
         let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
         let xml = DocumentGenerationXMLContent(rootName: "catalog", rootAttributes: [DocumentGenerationXMLAttribute(name: "version", value: "1")], namespaceDeclarations: [DocumentGenerationXMLAttribute(name: "xmlns:p", value: "urn:test")], nodes: [DocumentGenerationXMLNode(name: "p:item", attributes: [DocumentGenerationXMLAttribute(name: "id", value: "1")], text: "value", isEmpty: false, depth: 1)])
         _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "dispatch.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], xml: xml))
-        #expect(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first?.displayFilename == "dispatch.xml")
+        let dispatchArtifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        #expect(dispatchArtifact.displayFilename == "dispatch.xml")
         do { _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "missing.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [])); #expect(Bool(false)) } catch let error as DocumentGenerationError { if case .invalidSpec(let detail) = error { #expect(detail.contains("XML content is required")) } else { #expect(Bool(false)) } }
         let invalid = DocumentGenerationXMLContent(rootName: "root", nodes: [DocumentGenerationXMLNode(name: "a", attributes: [], text: "", isEmpty: true, depth: 3)])
         do { _ = try await tool.call(arguments: DocumentGenerationArguments(format: "xml", filename: "invalid.xml", title: "", sections: [], columns: [], rows: [], jsonText: "", artifactPaths: [], xml: invalid)); #expect(Bool(false)) } catch let error as DocumentGenerationError { #expect(error.localizedDescription.contains("depth")) }
@@ -1099,6 +1100,93 @@ struct CAUCO_AITests {
         print("STAGE42.8.6.2 PDF fixture: \(artifact.localPath)")
     }
 
+    @Test func conversationalPDFAcceptsTableOnlySection() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "pdf", filename: "table-only.pdf", title: "Comparison", sections: [
+            DocumentGenerationSection(heading: "Local vs Cloud", paragraphs: [], bullets: [], tables: [DocumentGenerationTable(columns: ["Mode", "Latency"], rows: [["Local", "Low"], ["Cloud", "Variable"]])])
+        ], columns: [], rows: [], jsonText: "", artifactPaths: []))
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        #expect(artifact.displayFilename == "table-only.pdf")
+    }
+
+    @Test func conversationalPDFRejectsCompletelyEmptySection() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        do {
+            _ = try await tool.call(arguments: DocumentGenerationArguments(format: "pdf", filename: "empty-section.pdf", title: "Empty", sections: [
+                DocumentGenerationSection(heading: "Empty", paragraphs: [], bullets: [])
+            ], columns: [], rows: [], jsonText: "", artifactPaths: []))
+            #expect(Bool(false))
+        } catch let error as DocumentGenerationError {
+            #expect(error.localizedDescription.contains("Narrative sections are incomplete"))
+        }
+    }
+
+    @Test func conversationalPDFRejectsTableOnlySectionWithInvalidTable() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        do {
+            _ = try await tool.call(arguments: DocumentGenerationArguments(format: "pdf", filename: "invalid-table.pdf", title: "Invalid", sections: [
+                DocumentGenerationSection(heading: "Comparison", paragraphs: [], bullets: [], tables: [DocumentGenerationTable(columns: [], rows: [["value"]])])
+            ], columns: [], rows: [], jsonText: "", artifactPaths: []))
+            #expect(Bool(false))
+        } catch let error as DocumentGenerationError {
+            #expect(error.localizedDescription.contains("table structure"))
+        }
+    }
+
+    @Test func conversationalPDFGeneratesExecutiveSummaryTableAndThreeUseCases() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "pdf", filename: "local-ai-brief.pdf", title: "Local AI — Technical Overview", sections: [
+            DocumentGenerationSection(heading: "Executive Summary", paragraphs: ["Local inference keeps data on device and can reduce latency and operating cost."], bullets: []),
+            DocumentGenerationSection(heading: "Local vs Cloud Inference", paragraphs: [], bullets: [], tables: [DocumentGenerationTable(columns: ["Dimension", "Local", "Cloud"], rows: [["Privacy", "On device", "Provider hosted"], ["Latency", "Low", "Network dependent"]])]),
+            DocumentGenerationSection(heading: "Use Case 1", paragraphs: ["Offline coding assistance."], bullets: []),
+            DocumentGenerationSection(heading: "Use Case 2", paragraphs: ["Private document analysis."], bullets: []),
+            DocumentGenerationSection(heading: "Use Case 3", paragraphs: ["Low-latency edge automation."], bullets: [])
+        ], columns: [], rows: [], jsonText: "", artifactPaths: []))
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        let pdf = try #require(PDFDocument(url: URL(fileURLWithPath: artifact.localPath)))
+        let text = (0..<pdf.pageCount).compactMap { pdf.page(at: $0)?.string }.joined(separator: "\n")
+        #expect(text.contains("Executive Summary")); #expect(text.contains("Local vs Cloud Inference")); #expect(text.contains("Use Case 3")); #expect(text.contains("Provider hosted"))
+    }
+
+    @Test func pdfAlignmentContractNormalizesOnlyInvalidAlignmentMetadata() {
+        #expect(DocumentGenerationTool.normalizedPDFAlignments(["left", "CENTER", "right"], columnCount: 3) == ["left", "CENTER", "right"])
+        #expect(DocumentGenerationTool.normalizedPDFAlignments([], columnCount: 3).isEmpty)
+        #expect(DocumentGenerationTool.normalizedPDFAlignments(["left"], columnCount: 3).isEmpty)
+        #expect(DocumentGenerationTool.normalizedPDFAlignments(["leading", "right", "left"], columnCount: 3).isEmpty)
+    }
+
+    @Test func conversationalPDFNormalizesInvalidAlignmentMetadataInTopLevelAndSectionTables() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        _ = try await tool.call(arguments: DocumentGenerationArguments(format: "pdf", filename: "invalid-alignment.pdf", title: "Alignment", sections: [
+            DocumentGenerationSection(heading: "Tabular Content", paragraphs: [], bullets: [], tables: [DocumentGenerationTable(columns: ["A", "B"], rows: [["x", "y"]], alignments: ["leading"])])
+        ], columns: [], rows: [], jsonText: "", artifactPaths: [], tables: [
+            DocumentGenerationTable(columns: ["A", "B"], rows: [["x", "y"]], alignments: ["left", "diagonal"])
+        ]))
+        let artifact = try #require(await GeneratedArtifactRegistry.shared.artifacts(for: conversation).first)
+        let pdf = try #require(PDFDocument(url: URL(fileURLWithPath: artifact.localPath)))
+        let text = (0..<pdf.pageCount).compactMap { index -> String? in
+            guard let page = pdf.page(at: index) else { return nil }
+            return page.string
+        }.joined()
+        #expect(text.contains("Alignment"))
+    }
+
+    @Test func conversationalPDFRejectsStructurallyInvalidTablesBeforeAlignmentNormalization() async throws {
+        let conversation = UUID(); defer { DocumentGenerationService.removeArtifacts(for: conversation); Task { await GeneratedArtifactRegistry.shared.clear(conversation) } }
+        let tool = DocumentGenerationTool(conversationID: conversation, onArtifact: nil)
+        do {
+            _ = try await tool.call(arguments: DocumentGenerationArguments(format: "pdf", filename: "invalid-shape.pdf", title: "Invalid", sections: [DocumentGenerationSection(heading: "Summary", paragraphs: ["Context"], bullets: [])], columns: [], rows: [], jsonText: "", artifactPaths: [], tables: [DocumentGenerationTable(columns: ["A", "B"], rows: [["only-one"]], alignments: ["leading"]) ]))
+            #expect(Bool(false))
+        } catch let error as DocumentGenerationError {
+            #expect(error.localizedDescription.contains("table structure"))
+        }
+    }
+
     @Test func professionalPDFMultipageTableRepeatsHeaders() throws {
         let conversation = UUID(); let service = try DocumentGenerationService(conversationID: conversation)
         let rows = (1...80).map { ["Item \($0)", "\($0 * 1250) EUR"] }
@@ -1209,8 +1297,16 @@ struct CAUCO_AITests {
     }
 
     @Test func stage426LargeTextEndToEndIngestionPreservesAndIndexesFixture() throws {
-        let url = URL(fileURLWithPath: "/Users/cauco/Desktop/cauco-ai-test-files/stage-42-6/long-document.txt")
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        let contents = "BEGIN_REFERENCE AURORA-BEGIN-6F3C-91D2\n"
+            + String(repeating: "long document body ", count: 2_000)
+            + "\nMIDDLE_REFERENCE AURORA-MIDDLE-2B7E-44A1\n"
+            + String(repeating: "indexed content ", count: 2_000)
+            + "\nEND_REFERENCE AURORA-END-8C5D-73F0\n"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("long-document.txt")
+        try contents.data(using: .utf8)!.write(to: url)
         let extracted = try AttachmentExtractionService().extract(url: url)
         #expect(extracted.content.utf8.count == (try Data(contentsOf: url)).count)
         let db = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-index-\(UUID().uuidString).sqlite"); defer { try? FileManager.default.removeItem(at: db) }
