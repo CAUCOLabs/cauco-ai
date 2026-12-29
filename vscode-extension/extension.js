@@ -8,6 +8,21 @@ let output;
 let proposal;
 const proposalScheme = 'cauco-proposal';
 
+function canonicalPath(value) { return require('fs').realpathSync.native(value); }
+function isWithin(root, file) { return file === root || file.startsWith(root.endsWith(require('path').sep) ? root : root + require('path').sep); }
+function authorizedProposal(document, request) {
+  if (request.approvalMode !== 'authorized') return false;
+  const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+  if (!folder || typeof request.workspaceRoot !== 'string' || typeof request.authorizedWorkspaceRoot !== 'string') return false;
+  try {
+    const workspaceRoot = canonicalPath(folder.uri.fsPath);
+    const requestedRoot = canonicalPath(request.workspaceRoot);
+    const authorizedRoot = canonicalPath(request.authorizedWorkspaceRoot);
+    const filePath = canonicalPath(document.uri.fsPath);
+    return workspaceRoot === requestedRoot && authorizedRoot === workspaceRoot && isWithin(authorizedRoot, filePath);
+  } catch { return false; }
+}
+
 function activate(context) {
   output = vscode.window.createOutputChannel('CAUCO AI Local Context');
   output.appendLine('Activated');
@@ -130,6 +145,9 @@ async function receiveProposal(connection, request) {
   const uri = document && document.uri.toString();
   const valid = document && request.documentURI === uri && document.version === Number(request.documentVersion) && document.uri.scheme === 'file';
   if (!valid) { output.appendLine(`Proposal validation failed requestId=${requestId}`); return sendResult(connection, request.requestId, 'stale', 'Document changed or unsupported.'); }
+  if (request.approvalMode === 'readOnly') return sendResult(connection, request.requestId, 'rejected', 'VS Code editing is disabled.');
+  const authorized = authorizedProposal(document, request);
+  if (request.approvalMode === 'authorized' && !authorized) return sendResult(connection, request.requestId, 'rejected', 'The file is outside the authorized VS Code workspace.');
   const range = new vscode.Range(Number(request.startLine), Number(request.startCharacter), Number(request.endLine), Number(request.endCharacter));
   if (!document.validatePosition(range.start).isEqual(range.start) || !document.validatePosition(range.end).isEqual(range.end) || range.isEmpty) { output.appendLine(`Proposal validation failed requestId=${requestId}`); return sendResult(connection, request.requestId, 'rejected', 'Invalid or empty selection.'); }
   const original = document.getText(range);
@@ -138,15 +156,18 @@ async function receiveProposal(connection, request) {
   const proposalURI = `${proposalScheme}:/${encodeURIComponent(request.requestId)}?document=${encodeURIComponent(uri)}`;
   proposal = { id: request.requestId, uri: proposalURI, documentURI: uri, documentVersion: Number(request.documentVersion), range, originalHash: request.originalHash, replacementText: request.replacementText, proposedDocument, connection, consumed: false };
   const pending = proposal;
-  output.appendLine(`Proposal opening diff requestId=${requestId}`);
-  await vscode.commands.executeCommand('vscode.diff', document.uri, vscode.Uri.parse(proposalURI), 'CAUCO AI Proposed Edit');
+  if (!authorized) {
+    output.appendLine(`Proposal opening diff requestId=${requestId}`);
+    await vscode.commands.executeCommand('vscode.diff', document.uri, vscode.Uri.parse(proposalURI), 'CAUCO AI Proposed Edit');
+  }
   if (proposal !== pending || pending.connection !== connection || connection !== socket) return;
-  const choice = await vscode.window.showInformationMessage('CAUCO AI proposed an edit.', 'Accept', 'Reject');
+  const choice = authorized ? 'Accept' : await vscode.window.showInformationMessage('CAUCO AI proposed an edit.', 'Accept', 'Reject');
   output.appendLine(`Proposal user decision requestId=${requestId} decision=${choice || 'dismissed'}`);
   if (proposal !== pending || pending.connection !== connection || connection !== socket) return;
   if (choice !== 'Accept') { if (proposal === pending) proposal = undefined; sendResult(connection, request.requestId, 'rejected', 'Rejected by user.'); return; }
   const current = vscode.workspace.textDocuments.find(item => item.uri.toString() === pending.documentURI);
   if (!current || current.uri.scheme !== 'file' || current.version !== pending.documentVersion || !current.validatePosition(pending.range.start).isEqual(pending.range.start) || !current.validatePosition(pending.range.end).isEqual(pending.range.end) || crypto.createHash('sha256').update(current.getText(pending.range), 'utf8').digest('hex') !== pending.originalHash) { if (proposal === pending) proposal = undefined; return sendResult(connection, request.requestId, 'stale', 'Document changed before acceptance.'); }
+  if (authorized && !authorizedProposal(current, request)) { if (proposal === pending) proposal = undefined; return sendResult(connection, request.requestId, 'rejected', 'Workspace authorization changed before application.'); }
   if (proposal !== pending || pending.consumed || pending.connection !== connection || connection !== socket) return;
   pending.consumed = true;
   const edit = new vscode.WorkspaceEdit(); edit.replace(current.uri, pending.range, pending.replacementText);

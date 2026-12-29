@@ -14,6 +14,7 @@ final class ChatViewModel {
         let id: UUID
         let title: String
         let modifiedAt: Date
+        let projectID: UUID?
     }
 
     var prompt = ""
@@ -36,6 +37,7 @@ final class ChatViewModel {
     private var generationTask: Task<Void, Never>?
     private var convertingLongPrompt = false
     private(set) var conversationID: UUID
+    private(set) var projects: [ConversationProjectSummary] = []
 
     var selectedArtifact: GeneratedArtifact? {
         guard let selectedArtifactID else { return nil }
@@ -133,9 +135,29 @@ final class ChatViewModel {
     func refreshConversationList() {
         do {
             conversations = try repository.fetchConversations().map {
-                ConversationSummary(id: $0.id, title: $0.title, modifiedAt: $0.modifiedAt)
+                ConversationSummary(id: $0.id, title: $0.title, modifiedAt: $0.modifiedAt, projectID: $0.projectID)
             }
+            projects = (try? repository.fetchProjects().map { ConversationProjectSummary(id: $0.id, name: $0.name, modifiedAt: $0.modifiedAt) }) ?? []
         } catch { errorMessage = error.localizedDescription }
+    }
+
+    func createProject(name: String, conversationIDs: Set<UUID>) { do { try repository.createProject(name: name, conversationIDs: conversationIDs); refreshConversationList() } catch { errorMessage = error.localizedDescription } }
+    func renameProject(_ id: UUID, name: String) { do { try repository.renameProject(id: id, name: name); refreshConversationList() } catch { errorMessage = error.localizedDescription } }
+    func move(_ ids: Set<UUID>, to projectID: UUID?) { do { try repository.assign(ids, to: projectID); refreshConversationList() } catch { errorMessage = error.localizedDescription } }
+    func deleteProject(_ id: UUID, includingConversations: Bool) {
+        guard !isGenerating else { return }
+        do {
+            let ids = try repository.conversationIDs(inProject: id)
+            if includingConversations { for conversationID in ids { deleteConversation(conversationID) } }
+            try repository.deleteProjectFolder(id: id)
+            refreshConversationList()
+        } catch { errorMessage = error.localizedDescription }
+    }
+    private func idsContainActive(_ projectID: UUID) -> Bool { conversations.first { $0.id == conversationID }?.projectID == projectID }
+    func deleteConversations(_ ids: Set<UUID>) {
+        guard !isGenerating else { return }
+        let targets = Array(ids)
+        for id in targets { deleteConversation(id) }
     }
 
     func newConversation() {
@@ -173,10 +195,14 @@ final class ChatViewModel {
     }
 
     func renameCurrentConversation(to title: String) {
+        renameConversation(conversationID, to: title)
+    }
+
+    func renameConversation(_ id: UUID, to title: String) {
         guard !isGenerating else { return }
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
-        do { try repository.renameConversation(id: conversationID, title: value); refreshConversationList() }
+        do { try repository.renameConversation(id: id, title: value); refreshConversationList() }
         catch { errorMessage = error.localizedDescription }
     }
 

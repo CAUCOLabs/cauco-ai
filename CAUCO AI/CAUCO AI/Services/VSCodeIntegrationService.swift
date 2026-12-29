@@ -137,7 +137,7 @@ final class VSCodeIntegrationService: ObservableObject {
         activeID == expiredID && activeGeneration == expiredGeneration
     }
 
-    func proposeEdit(conversationID: UUID, uri: String, version: Int, startLine: Int, startCharacter: Int, endLine: Int, endCharacter: Int, originalHash: String, replacement: String) async -> EditProposalOutcome {
+    func proposeEdit(conversationID: UUID, uri: String, version: Int, startLine: Int, startCharacter: Int, endLine: Int, endCharacter: Int, originalHash: String, replacement: String, permission: VSCodeEditPermission, authorizedWorkspaceRoot: String?) async -> EditProposalOutcome {
         guard authenticatedConnection != nil, pendingProposal == nil else { sendLogger.error("proposal rejected before send: busy or disconnected"); return .failed("VS Code is not ready for another edit.") }
         let id = UUID(); let generation = connectionGeneration
         return await withCheckedContinuation { continuation in
@@ -145,7 +145,7 @@ final class VSCodeIntegrationService: ObservableObject {
                 try? await Task.sleep(for: .seconds(120)); guard !Task.isCancelled else { return }; self?.expireProposal(id: id, generation: generation)
             }
             pendingProposal = PendingEditorProposal(id: id, conversationID: conversationID, connectionGeneration: generation, documentURI: uri, documentVersion: version, startLine: startLine, startCharacter: startCharacter, endLine: endLine, endCharacter: endCharacter, originalTextHash: originalHash, replacementText: replacement, continuation: continuation, timeoutTask: timeout)
-            send(["type": "edit_proposal", "requestId": id.uuidString, "documentURI": uri, "documentVersion": String(version), "startLine": String(startLine), "startCharacter": String(startCharacter), "endLine": String(endLine), "endCharacter": String(endCharacter), "originalHash": originalHash, "replacementText": replacement]) { [weak self] error in
+            send(["type": "edit_proposal", "requestId": id.uuidString, "documentURI": uri, "documentVersion": String(version), "startLine": String(startLine), "startCharacter": String(startCharacter), "endLine": String(endLine), "endCharacter": String(endCharacter), "originalHash": originalHash, "replacementText": replacement, "approvalMode": permission == .allowWorkspaceEdits ? "authorized" : "ask", "authorizedWorkspaceRoot": authorizedWorkspaceRoot ?? "", "workspaceRoot": context?.workspaceRoot ?? ""]) { [weak self] error in
                 if let error { self?.sendLogger.error("proposal send failed requestId=\(id.uuidString, privacy: .public) error=\(String(describing: error), privacy: .public)"); self?.finishProposal(.failed("Unable to send the edit proposal to VS Code.")) }
             }
         }

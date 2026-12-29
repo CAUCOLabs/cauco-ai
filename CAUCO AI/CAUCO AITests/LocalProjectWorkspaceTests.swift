@@ -3,6 +3,29 @@ import Testing
 @testable import CAUCO_AI
 
 struct LocalProjectWorkspaceTests {
+    @Test func automaticRoutingSupportsEnglishAndSpanishExplicitEdits() {
+        #expect(automaticComposerIntent("replace the selected expression", hasEditorContext: true) == .explicitEdit)
+        #expect(automaticComposerIntent("reemplaza la expresión seleccionada", hasEditorContext: true) == .explicitEdit)
+    }
+
+    @Test func workspaceAuthorizationUsesCanonicalBoundary() {
+        let context = VSCodeContext(workspaceName: "demo", workspaceRoot: "/tmp/demo/", filePath: "/tmp/demo/Sources/main.swift", language: "swift", selection: "x", document: "x")
+        #expect(workspaceAuthorizationMatches(context: context, authorizedRoot: "/tmp/demo"))
+        #expect(!workspaceAuthorizationMatches(context: context, authorizedRoot: "/tmp/dem"))
+        #expect(!workspaceAuthorizationMatches(context: context, authorizedRoot: "/tmp/other"))
+    }
+
+    @Test func automaticRoutingKeepsQuestionsHypotheticalsAndReviewsReadOnly() {
+        for value in ["What does this function do?", "show me an example", "review this code", "¿cómo funciona esto?", "qué pasaría si cambio esto"] {
+            #expect(automaticComposerIntent(value, hasEditorContext: true) == .readOnlyEditor)
+        }
+    }
+
+    @Test func automaticRoutingKeepsOrdinaryConversationAndDisconnectedEditingSafe() {
+        #expect(automaticComposerIntent("replace this", hasEditorContext: false) == .explicitEdit)
+        #expect(automaticComposerIntent("hello there", hasEditorContext: true) == .ordinary)
+        #expect(automaticComposerIntent("replace this", hasEditorContext: true) == .explicitEdit)
+    }
     @Test func composerRoutesNormalConversationWithoutEditorContext() {
         #expect(composerSubmissionRoute(mode: .normal, hasValidSelection: false, hasFreshContext: false) == .normalConversation)
     }

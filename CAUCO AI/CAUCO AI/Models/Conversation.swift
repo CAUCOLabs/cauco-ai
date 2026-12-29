@@ -9,14 +9,27 @@ final class Conversation {
     var modifiedAt: Date
     var transcriptData: Data?
     var schemaVersion: Int
+    var projectID: UUID?
     @Relationship(deleteRule: .cascade, inverse: \ConversationMessage.conversation)
     var messages: [ConversationMessage]
 
     init(id: UUID = UUID(), title: String = "New conversation", createdAt: Date = .now,
-         modifiedAt: Date = .now, transcriptData: Data? = nil, schemaVersion: Int = 1,
+         modifiedAt: Date = .now, transcriptData: Data? = nil, schemaVersion: Int = 1, projectID: UUID? = nil,
          messages: [ConversationMessage] = []) {
         self.id = id; self.title = title; self.createdAt = createdAt; self.modifiedAt = modifiedAt
-        self.transcriptData = transcriptData; self.schemaVersion = schemaVersion; self.messages = messages
+        self.transcriptData = transcriptData; self.schemaVersion = schemaVersion; self.projectID = projectID; self.messages = messages
+    }
+}
+
+@Model
+final class ConversationProject {
+    @Attribute(.unique) var id: UUID
+    var name: String
+    var createdAt: Date
+    var modifiedAt: Date
+
+    init(id: UUID = UUID(), name: String, createdAt: Date = .now, modifiedAt: Date = .now) {
+        self.id = id; self.name = name; self.createdAt = createdAt; self.modifiedAt = modifiedAt
     }
 }
 

@@ -3,10 +3,15 @@ import SwiftData
 
 enum ConversationRepositoryError: Error, LocalizedError, Equatable {
     case conversationNotFound(UUID)
+    case projectNotFound(UUID)
+    case invalidProjectName
+    case invalidConversationIDs([UUID])
     var errorDescription: String? {
-        switch self { case .conversationNotFound(let id): "Conversation not found: \(id.uuidString)" }
+        switch self { case .conversationNotFound(let id): "Conversation not found: \(id.uuidString)"; case .projectNotFound(let id): "Project not found: \(id.uuidString)"; case .invalidProjectName: "Project name cannot be empty."; case .invalidConversationIDs(let ids): "Conversation not found: \(ids.map(\.uuidString).joined(separator: ", "))" }
     }
 }
+
+struct ConversationProjectSummary: Identifiable, Equatable { let id: UUID; let name: String; let modifiedAt: Date }
 
 @MainActor
 final class ConversationRepository {
@@ -31,6 +36,46 @@ final class ConversationRepository {
         var descriptor = FetchDescriptor<Conversation>(predicate: #Predicate { $0.id == id }); descriptor.fetchLimit = 1
         return try modelContext.fetch(descriptor).first
     }
+
+    func fetchProjects() throws -> [ConversationProject] {
+        try modelContext.fetch(FetchDescriptor<ConversationProject>(sortBy: [SortDescriptor(\ConversationProject.modifiedAt, order: .reverse)]))
+    }
+
+    @discardableResult
+    func createProject(name: String, conversationIDs: Set<UUID> = []) throws -> ConversationProject {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines); guard !value.isEmpty else { throw ConversationRepositoryError.invalidProjectName }
+        let existing = Set(try fetchConversations().map(\.id)); let missing = conversationIDs.subtracting(existing); guard missing.isEmpty else { throw ConversationRepositoryError.invalidConversationIDs(Array(missing)) }
+        let project = ConversationProject(name: value); modelContext.insert(project)
+        for conversation in try fetchConversations() where conversationIDs.contains(conversation.id) { conversation.projectID = project.id }
+        do { try save() } catch { modelContext.rollback(); throw error }; return project
+    }
+
+    func renameProject(id: UUID, name: String) throws {
+        guard let project = try fetchProjects().first(where: { $0.id == id }) else { throw ConversationRepositoryError.projectNotFound(id) }
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines); guard !value.isEmpty else { throw ConversationRepositoryError.invalidProjectName }
+        project.name = value; project.modifiedAt = .now; try save()
+    }
+
+    func assign(_ ids: Set<UUID>, to projectID: UUID?, save shouldSave: Bool = true) throws {
+        if let projectID, try fetchProjects().first(where: { $0.id == projectID }) == nil { throw ConversationRepositoryError.projectNotFound(projectID) }
+        let conversations = try fetchConversations(); let existing = Set(conversations.map(\.id)); let missing = ids.subtracting(existing); guard missing.isEmpty else { throw ConversationRepositoryError.invalidConversationIDs(Array(missing)) }
+        for conversation in conversations where ids.contains(conversation.id) { conversation.projectID = projectID }
+        if shouldSave { try save() }
+    }
+
+    func deleteProject(id: UUID, includingConversations: Bool) throws {
+        guard try fetchProjects().contains(where: { $0.id == id }) else { throw ConversationRepositoryError.projectNotFound(id) }
+        let ids = Set(try fetchConversations().filter { $0.projectID == id }.map(\.id))
+        if includingConversations { for conversation in try fetchConversations() where ids.contains(conversation.id) { modelContext.delete(conversation) } }
+        else { try assign(ids, to: nil, save: false) }
+        if let project = try fetchProjects().first(where: { $0.id == id }) { modelContext.delete(project) }
+        try save()
+    }
+
+    func deleteProjectFolder(id: UUID) throws { try deleteProject(id: id, includingConversations: false) }
+    func conversationIDs(inProject id: UUID) throws -> Set<UUID> { guard try fetchProjects().contains(where: { $0.id == id }) else { throw ConversationRepositoryError.projectNotFound(id) }; return Set(try fetchConversations().filter { $0.projectID == id }.map(\.id)) }
+
+    func deleteConversations(ids: Set<UUID>) throws { for conversation in try fetchConversations() where ids.contains(conversation.id) { modelContext.delete(conversation) }; try save() }
 
     func renameConversation(id: UUID, title: String) throws {
         let value = try requireConversation(id: id); value.title = title; value.modifiedAt = .now; try save()

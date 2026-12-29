@@ -19,6 +19,37 @@ enum ComposerSubmissionRoute: Equatable {
     case invalidEditSelection
 }
 
+enum AutomaticComposerIntent: Equatable { case ordinary, readOnlyEditor, explicitEdit }
+
+func canonicalWorkspaceRoot(_ path: String) -> String { URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path }
+func activeConversationForSelection(_ selection: Set<UUID>, current: UUID?) -> UUID? {
+    selection.count == 1 ? selection.first : current
+}
+func activeConversationForSelection(_ selection: Set<UUID>, conversationIDs: Set<UUID>, current: UUID?) -> UUID? {
+    guard selection.count == 1, let candidate = selection.first, conversationIDs.contains(candidate) else { return current }
+    return candidate
+}
+func contextMenuConversationIDs(selected: Set<UUID>, target: UUID) -> Set<UUID> {
+    selected.contains(target) ? selected : [target]
+}
+func workspaceAuthorizationMatches(context: VSCodeContext, authorizedRoot: String?) -> Bool {
+    guard let authorizedRoot, !authorizedRoot.isEmpty, let filePath = context.filePath, !context.workspaceRoot.isEmpty else { return false }
+    let root = canonicalWorkspaceRoot(authorizedRoot); let workspace = canonicalWorkspaceRoot(context.workspaceRoot); let file = canonicalWorkspaceRoot(filePath)
+    return root == workspace && (file == root || file.hasPrefix(root.hasSuffix("/") ? root : root + "/"))
+}
+
+func automaticComposerIntent(_ input: String, hasEditorContext: Bool) -> AutomaticComposerIntent {
+    let value = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let explicitEdit = value.range(of: #"^(please\s+|can you\s+|could you\s+|por favor\s+|puedes\s+|podrías\s+)?(edit|change|replace|remove|delete|fix|refactor|rename|update|modify|apply|haz|cambia|reemplaza|elimina|borra|corrige|refactoriza|renombra|actualiza|modifica)\b.+"#, options: .regularExpression) != nil
+    if explicitEdit { return .explicitEdit }
+    guard hasEditorContext else { return .ordinary }
+    let readOnlyPhrase = value.hasSuffix("?") || value.contains("how would") || value.contains("how do") || value.contains("explain") || value.contains("review") || value.contains("show me") || value.contains("what if") || value.contains("qué pasaría") || value.contains("cómo funciona") || value.contains("explica") || value.contains("revisa") || value.contains("muéstrame") || value.contains("que pasaria")
+    if readOnlyPhrase { return .readOnlyEditor }
+    let codeRelated = ["this", "esto", "selection", "selección", "seleccion", "code", "código", "codigo", "function", "función", "funcion", "line", "línea", "linea", "file", "archivo", "selected", "seleccionado"].contains { value.contains($0) }
+    guard codeRelated else { return .ordinary }
+    return .readOnlyEditor
+}
+
 func composerSubmissionRoute(mode: ComposerMode, hasValidSelection: Bool, hasFreshContext: Bool) -> ComposerSubmissionRoute {
     switch mode {
     case .normal: return .normalConversation
@@ -39,9 +70,10 @@ struct ContentView: View {
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showingDeleteConfirmation = false
-    @State private var conversationToDelete: UUID?
+    @State private var conversationsToDelete = Set<UUID>()
     @State private var showingRename = false
     @State private var renameText = ""
+    @State private var conversationToRename: UUID?
     @State private var showingFileImporter = false
     @State private var showingProjectImporter = false
     @State private var pasteMonitor: Any?
@@ -55,6 +87,12 @@ struct ContentView: View {
     @State private var editProgressText: String?
     @State private var editingContext: VSCodeContext?
     @State private var isRefreshingEditorContext = false
+    @State private var selectedConversationIDs = Set<UUID>()
+    @State private var activeConversationID: UUID?
+    @State private var showingNewProject = false
+    @State private var projectName = ""
+    @State private var projectToRename: UUID?
+    @State private var projectToDelete: UUID?
     @State private var showingVSCodePopover = false
     init(modelContext: ModelContext, settings: AppSettings, sessionManager: FoundationModelSessionManager) {
         self.settings = settings
@@ -80,15 +118,16 @@ struct ContentView: View {
         .sheet(item: $previewArtifact) { artifact in ArtifactPreviewView(artifact: artifact) }
         .alert("Delete conversation?", isPresented: $showingDeleteConfirmation) {
             Button("Delete", role: .destructive) {
-                if let id = conversationToDelete { viewModel.deleteConversation(id) }
+                viewModel.deleteConversations(conversationsToDelete)
+                conversationsToDelete.removeAll()
             }
-            Button("Cancel", role: .cancel) { conversationToDelete = nil }
+            Button("Cancel", role: .cancel) { conversationsToDelete.removeAll() }
         } message: {
-            Text("This conversation and its local history will be deleted.")
+            Text("\(conversationsToDelete.count) conversation\(conversationsToDelete.count == 1 ? "" : "s") and local histor\(conversationsToDelete.count == 1 ? "y" : "ies") will be deleted.")
         }
         .alert("Rename conversation", isPresented: $showingRename) {
             TextField("Conversation name", text: $renameText)
-            Button("Rename") { viewModel.renameCurrentConversation(to: renameText) }
+            Button("Save") { if let id = conversationToRename { viewModel.renameConversation(id, to: renameText) }; conversationToRename = nil }
             Button("Cancel", role: .cancel) {}
         }
         .alert("Save As failed", isPresented: Binding(get: { saveError != nil }, set: { if !$0 { saveError = nil } })) {
@@ -99,54 +138,106 @@ struct ContentView: View {
     }
 
     private var sidebar: some View {
-        List {
-            Section("Conversations") {
-                ForEach(viewModel.conversations) { conversation in
-                    HStack {
-                        Label(conversation.title, systemImage: conversation.id == viewModel.conversationID ? "bubble.left.fill" : "bubble.left")
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if !viewModel.isGenerating {
-                            Menu {
-                                if conversation.id == viewModel.conversationID {
-                                    Button("Rename") {
-                                        renameText = conversation.title
-                                        showingRename = true
-                                    }
-                                }
-                                Button("Delete", role: .destructive) {
-                                    conversationToDelete = conversation.id
-                                    showingDeleteConfirmation = true
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
-                            .menuStyle(.borderlessButton)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture { cancelEditorMode(); viewModel.selectConversation(conversation.id) }
-                    .padding(.vertical, 3)
-                    .listRowBackground(
-                        conversation.id == viewModel.conversationID
-                            ? RoundedRectangle(cornerRadius: 7).fill(Color.accentColor.opacity(0.14))
-                            : nil
-                    )
-                    .opacity(viewModel.isGenerating && conversation.id != viewModel.conversationID ? 0.5 : 1)
+        List(selection: $selectedConversationIDs) {
+            Section("Projects") {
+                ForEach(viewModel.projects) { project in
+                    projectSection(project)
+                    .contextMenu { projectMenu(project) }
                 }
             }
+            Section("Chat History") {
+                ungroupedConversationRows
+            }
+        }
+        .onChange(of: selectedConversationIDs) { _, ids in
+            // Only conversation rows navigate. Project folder IDs are not conversation IDs.
+            let conversationIDs = Set(viewModel.conversations.map(\.id))
+            guard let id = activeConversationForSelection(ids, conversationIDs: conversationIDs, current: activeConversationID), id != activeConversationID else { return }
+            activeConversationID = id
+            cancelEditorMode()
+            viewModel.selectConversation(id)
         }
         .listStyle(.sidebar)
         .navigationTitle("CAUCO AI")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { cancelEditorMode(); viewModel.newConversation() } label: {
-                    Image(systemName: "square.and.pencil")
-                }
-                .disabled(viewModel.isGenerating)
-                .help("New conversation")
+                Button { cancelEditorMode(); viewModel.newConversation() } label: { Image(systemName: "square.and.pencil") }
+                    .disabled(viewModel.isGenerating).help("New conversation")
             }
         }
+        .alert("New Project", isPresented: $showingNewProject) {
+            TextField("Project name", text: $projectName)
+            Button("Create") { viewModel.createProject(name: projectName, conversationIDs: selectedConversationIDs); projectName = "" }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Rename Project", isPresented: Binding(get: { projectToRename != nil }, set: { if !$0 { projectToRename = nil } })) {
+            TextField("Project name", text: $projectName)
+            Button("Rename") { if let id = projectToRename { viewModel.renameProject(id, name: projectName) }; projectToRename = nil }
+            Button("Cancel", role: .cancel) { projectToRename = nil }
+        }
+        .confirmationDialog("Delete Project", isPresented: Binding(get: { projectToDelete != nil }, set: { if !$0 { projectToDelete = nil } }), titleVisibility: .visible) {
+            Button("Delete folder only") { if let id = projectToDelete { viewModel.deleteProject(id, includingConversations: false) }; projectToDelete = nil }
+            Button("Delete folder and conversations", role: .destructive) { if let id = projectToDelete { viewModel.deleteProject(id, includingConversations: true) }; projectToDelete = nil }
+            Button("Cancel", role: .cancel) { projectToDelete = nil }
+        } message: { Text("Deleting conversations permanently removes their messages and transcripts. Physical source files are not affected.") }
+    }
+
+    private var ungroupedConversationRows: some View {
+        let conversations: [ChatViewModel.ConversationSummary] = viewModel.conversations.filter { $0.projectID == nil }
+        return conversationRows(conversations)
+    }
+
+    private func projectSection(_ project: ConversationProjectSummary) -> some View {
+        let conversations: [ChatViewModel.ConversationSummary] = viewModel.conversations.filter { summary in
+            summary.projectID == project.id
+        }
+        return DisclosureGroup(project.name) {
+            conversationRows(conversations)
+        }
+    }
+
+    private func conversationRows(_ conversations: [ChatViewModel.ConversationSummary]) -> some View {
+        ForEach(conversations) { conversation in
+            conversationRow(conversation)
+                .tag(conversation.id)
+        }
+    }
+
+    @ViewBuilder private func conversationRow(_ conversation: ChatViewModel.ConversationSummary) -> some View {
+                    HStack {
+                        Label(conversation.title, systemImage: conversation.id == viewModel.conversationID ? "bubble.left.fill" : "bubble.left")
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                    .contextMenu { conversationMenu(conversation) }
+                    .padding(.vertical, 3)
+                    .listRowBackground(
+                        selectedConversationIDs.contains(conversation.id) || conversation.id == viewModel.conversationID
+                            ? RoundedRectangle(cornerRadius: 7).fill(Color.accentColor.opacity(0.14))
+                            : nil
+                    )
+                    .opacity(viewModel.isGenerating && conversation.id != viewModel.conversationID ? 0.5 : 1)
+    }
+
+    @ViewBuilder private func conversationMenu(_ conversation: ChatViewModel.ConversationSummary) -> some View {
+        // A secondary click on an unselected row must not act on an unrelated batch.
+        let ids = contextMenuConversationIDs(selected: selectedConversationIDs, target: conversation.id)
+        if ids.count == 1 {
+            Button("Rename Chat") { renameText = conversation.title; conversationToRename = conversation.id; showingRename = true }
+        }
+        Button("New Project from Selection") { selectedConversationIDs = Set(ids); showingNewProject = true }
+        Menu("Move to Project") { ForEach(viewModel.projects) { project in Button(project.name) { viewModel.move(Set(ids), to: project.id) } } }
+        if conversation.projectID != nil { Button("Remove from Project") { viewModel.move(Set(ids), to: nil) } }
+        Divider()
+        Button(ids.count > 1 ? "Delete Selected Chats" : "Delete Chat", role: .destructive) { conversationsToDelete = ids; showingDeleteConfirmation = true }
+    }
+
+    @ViewBuilder private func projectMenu(_ project: ConversationProjectSummary) -> some View {
+        Button("Rename Project") { projectName = project.name; projectToRename = project.id }
+        Button("New Chat in Project") { viewModel.newConversation() }
+        Divider()
+        Button("Delete Project", role: .destructive) { projectToDelete = project.id }
     }
 
     private var chatPanel: some View {
@@ -294,14 +385,28 @@ struct ContentView: View {
 
     private func submitMessage() {
         Self.sendLogger.info("submit mode=\(String(describing: self.composerMode), privacy: .public) refreshing=\(self.isRefreshingEditorContext, privacy: .public)")
-        if composerMode == .editSelection {
+        if viewModel.selectedArtifact != nil {
+            viewModel.sendMessage()
+            return
+        }
+        let input = viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch automaticComposerIntent(input, hasEditorContext: vscodeIntegration.context != nil) {
+        case .explicitEdit:
             guard viewModel.isModelAvailable else {
                 viewModel.errorMessage = "The local model is unavailable. Editing cannot proceed."
                 return
             }
             guard !isRefreshingEditorContext else { viewModel.errorMessage = "VS Code context is still refreshing. Try again."; return }
-            editVSCodeSelection()
+            editVSCodeSelection(target: vscodeIntegration.context)
             return
+        case .readOnlyEditor:
+            guard !isRefreshingEditorContext else { viewModel.errorMessage = "VS Code context is still refreshing. Try again."; return }
+            Task { @MainActor in
+                do { viewModel.sendMessage(editorContext: try await vscodeIntegration.requestFreshContext(target: vscodeIntegration.context)) }
+                catch { viewModel.errorMessage = error.localizedDescription }
+            }
+            return
+        case .ordinary: break
         }
         guard editorContextAttached else { viewModel.sendMessage(); return }
         guard !isRefreshingEditorContext else { Self.sendLogger.info("submit blocked refreshing=true"); return }
@@ -317,7 +422,7 @@ struct ContentView: View {
         Self.sendLogger.info("send lock released")
     }
 
-    private func editVSCodeSelection() {
+    private func editVSCodeSelection(target: VSCodeContext? = nil) {
         let instruction = viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !instruction.isEmpty else { viewModel.errorMessage = "Describe the requested selection change first."; return }
         guard !isEditingSelection else { return }
@@ -328,14 +433,15 @@ struct ContentView: View {
         Task { @MainActor in
             defer { isEditingSelection = false; editProgressText = nil }
             do {
-                guard let captured = editingContext else { throw NSError(domain: "CAUCO AI Edit", code: 4, userInfo: [NSLocalizedDescriptionKey: "Attach the VS Code selection again before editing."]) }
-                let context = try await vscodeIntegration.requestFreshContext(target: captured)
+                let context = try await vscodeIntegration.requestFreshContext(target: target ?? editingContext)
                 guard !context.selection.isEmpty,
                       let uri = context.documentURI, URL(string: uri)?.scheme == "file",
                       let version = context.documentVersion,
                       let sl = context.selectionStartLine, let sc = context.selectionStartCharacter,
                       let el = context.selectionEndLine, let ec = context.selectionEndCharacter,
                       let language = context.language else { throw NSError(domain: "CAUCO AI Edit", code: 3, userInfo: [NSLocalizedDescriptionKey: "Select a nonempty source region in a file-backed VS Code document."]) }
+                guard settings.vscodeEditPermission != .readOnly else { throw NSError(domain: "CAUCO AI Edit", code: 6, userInfo: [NSLocalizedDescriptionKey: "VS Code editing is disabled by the Read only permission."]) }
+                guard settings.vscodeEditPermission != .allowWorkspaceEdits || workspaceAuthorizationMatches(context: context, authorizedRoot: settings.authorizedVSCodeWorkspaceRoot) else { throw NSError(domain: "CAUCO AI Edit", code: 7, userInfo: [NSLocalizedDescriptionKey: "This VS Code file is outside the authorized workspace."]) }
                 editProgressText = "Generating replacement…"
                 let hash = SHA256.hash(data: Data(context.selection.utf8)).map { String(format: "%02x", $0) }.joined()
                 let prompt = """
@@ -350,7 +456,7 @@ struct ContentView: View {
                 guard result.replacementText.utf8.count <= 200_000 else { throw NSError(domain: "CAUCO AI Edit", code: 1, userInfo: [NSLocalizedDescriptionKey: "The proposed replacement is too large."]) }
                 guard result.replacementText != context.selection || instruction.range(of: #"(?i)\b(delete|remove|elimina|borrar|borra)\b"#, options: .regularExpression) != nil else { throw NSError(domain: "CAUCO AI Edit", code: 2, userInfo: [NSLocalizedDescriptionKey: "The proposed replacement does not change the selected text."]) }
                 editProgressText = "Waiting for approval in VS Code"
-                let outcome = await vscodeIntegration.proposeEdit(conversationID: viewModel.conversationID, uri: uri, version: version, startLine: sl, startCharacter: sc, endLine: el, endCharacter: ec, originalHash: hash, replacement: result.replacementText)
+                let outcome = await vscodeIntegration.proposeEdit(conversationID: viewModel.conversationID, uri: uri, version: version, startLine: sl, startCharacter: sc, endLine: el, endCharacter: ec, originalHash: hash, replacement: result.replacementText, permission: settings.vscodeEditPermission, authorizedWorkspaceRoot: settings.authorizedVSCodeWorkspaceRoot)
                 switch outcome {
                 case .accepted:
                     let filename = URL(string: uri)?.lastPathComponent ?? context.filePath ?? "selected file"
@@ -395,6 +501,17 @@ struct ContentView: View {
     private var composer: some View {
         VStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 12) {
+                if let context = vscodeIntegration.context {
+                    let filename = context.filePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "VS Code"
+                    Text("VS Code · \(filename) · \(context.selection.isEmpty ? "document" : "selection")")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Picker("VS Code editing", selection: Binding(get: { settings.vscodeEditPermission }, set: { newValue in
+                    if newValue == .allowWorkspaceEdits, let context = vscodeIntegration.context, !context.workspaceRoot.isEmpty { settings.authorizedVSCodeWorkspaceRoot = canonicalWorkspaceRoot(context.workspaceRoot) }
+                    else if newValue == .allowWorkspaceEdits { viewModel.errorMessage = "Connect VS Code to authorize a workspace."; return }
+                    if newValue != .allowWorkspaceEdits { settings.authorizedVSCodeWorkspaceRoot = nil }
+                    settings.vscodeEditPermission = newValue
+                })) { ForEach(VSCodeEditPermission.allCases) { Text($0.label).tag($0) } }.pickerStyle(.menu).font(.caption2).labelsHidden().help("VS Code editing permission")
                 if let artifact = viewModel.selectedArtifact {
                     HStack { Image(systemName: "pencil.and.outline"); Text("Revising \(artifact.displayFilename)").font(.caption); Spacer(); Button("Cancel") { viewModel.clearSelectedArtifact() }.buttonStyle(.borderless) }
                         .accessibilityElement(children: .combine)
@@ -437,21 +554,7 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .disabled(viewModel.isGenerating)
                     .help("Attach files")
-                    if let context = vscodeIntegration.context, !editorContextAttached {
-                        Button { attachVSCodeContext() } label: {
-                            Image(systemName: "curlybraces.square")
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(viewModel.isGenerating)
-                        .help(context.selection.isEmpty ? "Attach VS Code document" : "Attach VS Code selection")
-                        .accessibilityLabel(context.selection.isEmpty ? "Attach VS Code document" : "Attach VS Code selection")
-                    }
-                    if let context = vscodeIntegration.context, !context.selection.isEmpty, !editorContextAttached {
-                        Button { editingContext = context; composerMode = .editSelection; viewModel.clearSelectedArtifact() } label: { Image(systemName: "pencil.and.outline") }.buttonStyle(.plain).disabled(viewModel.isGenerating).help("Edit selected VS Code source").accessibilityLabel("Edit Selection")
-                    }
-                    if let context = vscodeIntegration.context, !context.selection.isEmpty, editorContextAttached, composerMode != .editSelection {
-                        Button { editingContext = context; composerMode = .editSelection; viewModel.clearSelectedArtifact() } label: { Image(systemName: "pencil.and.outline") }.buttonStyle(.plain).disabled(viewModel.isGenerating).help("Edit selected VS Code source").accessibilityLabel("Edit Selection")
-                    }
+                    if vscodeIntegration.context != nil { Text("⌘↩ uses the current VS Code context").font(.caption2).foregroundStyle(.secondary) }
                     if composerMode == .editSelection, let context = vscodeIntegration.context {
                         Label("Editing \(URL(fileURLWithPath: context.filePath ?? "selection").lastPathComponent)", systemImage: "pencil.and.outline").font(.caption)
                         Button("Cancel") { cancelEditorMode() }.buttonStyle(.borderless)
