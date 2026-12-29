@@ -3,6 +3,55 @@ import Testing
 @testable import CAUCO_AI
 
 struct LocalProjectWorkspaceTests {
+    @Test func composerRoutesNormalConversationWithoutEditorContext() {
+        #expect(composerSubmissionRoute(mode: .normal, hasValidSelection: false, hasFreshContext: false) == .normalConversation)
+    }
+
+    @Test func composerRoutesAttachedEditorAsReadOnly() {
+        #expect(composerSubmissionRoute(mode: .readOnlyEditor, hasValidSelection: true, hasFreshContext: true) == .readOnlyEditor)
+    }
+
+    @Test func composerRoutesExplicitSelectionEditingOnlyWithFreshValidContext() {
+        #expect(composerSubmissionRoute(mode: .editSelection, hasValidSelection: true, hasFreshContext: true) == .editSelection)
+    }
+
+    @Test func composerRejectsInvalidOrStaleSelectionEditing() {
+        #expect(composerSubmissionRoute(mode: .editSelection, hasValidSelection: false, hasFreshContext: true) == .invalidEditSelection)
+        #expect(composerSubmissionRoute(mode: .editSelection, hasValidSelection: true, hasFreshContext: false) == .invalidEditSelection)
+    }
+
+    @Test func composerEditingRouteHasNoArtifactFallback() {
+        let route = composerSubmissionRoute(mode: .editSelection, hasValidSelection: true, hasFreshContext: true)
+        #expect(route == .editSelection)
+        #expect(route != .normalConversation)
+        #expect(route != .readOnlyEditor)
+    }
+
+    @Test func editProposalOutcomesRemainDistinctForLifecycleRendering() {
+        let outcomes: [VSCodeIntegrationService.EditProposalOutcome] = [.accepted, .rejected("user declined"), .cancelled, .stale("changed"), .timedOut, .failed("network")]
+        #expect(outcomes.count == 6)
+        #expect(outcomes[0] != outcomes[1])
+        #expect(outcomes[4] != outcomes[5])
+    }
+
+    @Test func expiredProposalOnlyCancelsMatchingGeneration() {
+        let proposal = UUID(); let generation = UUID()
+        #expect(VSCodeIntegrationService.shouldCancelExpiredProposal(activeID: proposal, activeGeneration: generation, expiredID: proposal, expiredGeneration: generation))
+        #expect(!VSCodeIntegrationService.shouldCancelExpiredProposal(activeID: UUID(), activeGeneration: generation, expiredID: proposal, expiredGeneration: generation))
+        #expect(!VSCodeIntegrationService.shouldCancelExpiredProposal(activeID: proposal, activeGeneration: UUID(), expiredID: proposal, expiredGeneration: generation))
+    }
+
+    @Test func editingInstructionIsRepresentedAsNormalUserMessage() {
+        let message = ChatMessage(content: "replace the selected expression", isUser: true)
+        #expect(message.isUser)
+        #expect(message.content == "replace the selected expression")
+    }
+
+    @Test func editSelectionSubmissionIsNotSilentlyDisabledWhenModelIsUnavailable() {
+        #expect(composerEditSubmissionIsEnabled(mode: .editSelection, modelAvailable: false))
+        #expect(!composerEditSubmissionIsEnabled(mode: .normal, modelAvailable: false))
+    }
+
     private func fixture() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-project-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("Sources"), withIntermediateDirectories: true)

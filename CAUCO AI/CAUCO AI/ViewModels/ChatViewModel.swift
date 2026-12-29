@@ -300,6 +300,12 @@ final class ChatViewModel {
                                          transcriptData: transcript)
     }
 
+    func appendPersistedMessage(_ message: ChatMessage) {
+        messages.append(message)
+        do { try persistCurrentSession() }
+        catch { errorMessage = error.localizedDescription }
+    }
+
     var isModelAvailable: Bool {
         sessionManager.isModelAvailable
     }

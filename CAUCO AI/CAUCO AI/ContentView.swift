@@ -4,11 +4,38 @@ import UniformTypeIdentifiers
 import AppKit
 import PDFKit
 import os
+import CryptoKit
+
+enum ComposerMode: Equatable {
+    case normal
+    case readOnlyEditor
+    case editSelection
+}
+
+enum ComposerSubmissionRoute: Equatable {
+    case normalConversation
+    case readOnlyEditor
+    case editSelection
+    case invalidEditSelection
+}
+
+func composerSubmissionRoute(mode: ComposerMode, hasValidSelection: Bool, hasFreshContext: Bool) -> ComposerSubmissionRoute {
+    switch mode {
+    case .normal: return .normalConversation
+    case .readOnlyEditor: return .readOnlyEditor
+    case .editSelection: return hasValidSelection && hasFreshContext ? .editSelection : .invalidEditSelection
+    }
+}
+
+func composerEditSubmissionIsEnabled(mode: ComposerMode, modelAvailable: Bool) -> Bool {
+    mode == .editSelection || modelAvailable
+}
 
 struct ContentView: View {
     private static let sendLogger = Logger(subsystem: "com.cauco.ai", category: "EditorSend")
     @State private var viewModel: ChatViewModel
     let settings: AppSettings
+    let sessionManager: FoundationModelSessionManager
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var showingDeleteConfirmation = false
@@ -23,10 +50,15 @@ struct ContentView: View {
     @StateObject private var vscodeIntegration = VSCodeIntegrationService()
     @State private var editorContextAttached = false
     @State private var editorContextIdentity: String?
+    @State private var composerMode: ComposerMode = .normal
+    @State private var isEditingSelection = false
+    @State private var editProgressText: String?
+    @State private var editingContext: VSCodeContext?
     @State private var isRefreshingEditorContext = false
     @State private var showingVSCodePopover = false
     init(modelContext: ModelContext, settings: AppSettings, sessionManager: FoundationModelSessionManager) {
         self.settings = settings
+        self.sessionManager = sessionManager
         let viewModel = ChatViewModel(modelContext: modelContext, sessionManager: sessionManager)
         _viewModel = State(initialValue: viewModel)
     }
@@ -93,7 +125,7 @@ struct ContentView: View {
                         }
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture { editorContextAttached = false; editorContextIdentity = nil; viewModel.selectConversation(conversation.id) }
+                    .onTapGesture { cancelEditorMode(); viewModel.selectConversation(conversation.id) }
                     .padding(.vertical, 3)
                     .listRowBackground(
                         conversation.id == viewModel.conversationID
@@ -108,7 +140,7 @@ struct ContentView: View {
         .navigationTitle("CAUCO AI")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { editorContextAttached = false; editorContextIdentity = nil; viewModel.newConversation() } label: {
+                Button { cancelEditorMode(); viewModel.newConversation() } label: {
                     Image(systemName: "square.and.pencil")
                 }
                 .disabled(viewModel.isGenerating)
@@ -152,6 +184,7 @@ struct ContentView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                if let editProgressText { Label(editProgressText, systemImage: "pencil.and.outline").font(.caption2).foregroundStyle(.secondary) }
             }
             .padding()
 
@@ -185,6 +218,12 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 430)
+            if let errorMessage = viewModel.errorMessage {
+                Text(errorMessage)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 430)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -254,7 +293,16 @@ struct ContentView: View {
     }
 
     private func submitMessage() {
-        Self.sendLogger.info("submit entered attached=\(self.editorContextAttached, privacy: .public) refreshing=\(self.isRefreshingEditorContext, privacy: .public) promptEmpty=\(self.viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, privacy: .public)")
+        Self.sendLogger.info("submit mode=\(String(describing: self.composerMode), privacy: .public) refreshing=\(self.isRefreshingEditorContext, privacy: .public)")
+        if composerMode == .editSelection {
+            guard viewModel.isModelAvailable else {
+                viewModel.errorMessage = "The local model is unavailable. Editing cannot proceed."
+                return
+            }
+            guard !isRefreshingEditorContext else { viewModel.errorMessage = "VS Code context is still refreshing. Try again."; return }
+            editVSCodeSelection()
+            return
+        }
         guard editorContextAttached else { viewModel.sendMessage(); return }
         guard !isRefreshingEditorContext else { Self.sendLogger.info("submit blocked refreshing=true"); return }
         guard let attachedIdentity = editorContextIdentity, let current = vscodeIntegration.context,
@@ -269,8 +317,70 @@ struct ContentView: View {
         Self.sendLogger.info("send lock released")
     }
 
+    private func editVSCodeSelection() {
+        let instruction = viewModel.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !instruction.isEmpty else { viewModel.errorMessage = "Describe the requested selection change first."; return }
+        guard !isEditingSelection else { return }
+        isEditingSelection = true
+        editProgressText = "Retrieving VS Code context…"
+        viewModel.appendPersistedMessage(ChatMessage(content: instruction, isUser: true))
+        viewModel.prompt = ""
+        Task { @MainActor in
+            defer { isEditingSelection = false; editProgressText = nil }
+            do {
+                guard let captured = editingContext else { throw NSError(domain: "CAUCO AI Edit", code: 4, userInfo: [NSLocalizedDescriptionKey: "Attach the VS Code selection again before editing."]) }
+                let context = try await vscodeIntegration.requestFreshContext(target: captured)
+                guard !context.selection.isEmpty,
+                      let uri = context.documentURI, URL(string: uri)?.scheme == "file",
+                      let version = context.documentVersion,
+                      let sl = context.selectionStartLine, let sc = context.selectionStartCharacter,
+                      let el = context.selectionEndLine, let ec = context.selectionEndCharacter,
+                      let language = context.language else { throw NSError(domain: "CAUCO AI Edit", code: 3, userInfo: [NSLocalizedDescriptionKey: "Select a nonempty source region in a file-backed VS Code document."]) }
+                editProgressText = "Generating replacement…"
+                let hash = SHA256.hash(data: Data(context.selection.utf8)).map { String(format: "%02x", $0) }.joined()
+                let prompt = """
+                Replace only the selected source region. Return only replacement source text, with no Markdown fences or commentary. Preserve syntax and intent. Language: \(language).
+                User instruction: \(instruction)
+                Selected source:
+                \(context.selection)
+                Bounded surrounding document context:
+                \(String(context.document.prefix(12_000)))
+                """
+                let result = try await sessionManager.generateRegionReplacement(for: viewModel.conversationID, prompt: prompt)
+                guard result.replacementText.utf8.count <= 200_000 else { throw NSError(domain: "CAUCO AI Edit", code: 1, userInfo: [NSLocalizedDescriptionKey: "The proposed replacement is too large."]) }
+                guard result.replacementText != context.selection || instruction.range(of: #"(?i)\b(delete|remove|elimina|borrar|borra)\b"#, options: .regularExpression) != nil else { throw NSError(domain: "CAUCO AI Edit", code: 2, userInfo: [NSLocalizedDescriptionKey: "The proposed replacement does not change the selected text."]) }
+                editProgressText = "Waiting for approval in VS Code"
+                let outcome = await vscodeIntegration.proposeEdit(conversationID: viewModel.conversationID, uri: uri, version: version, startLine: sl, startCharacter: sc, endLine: el, endCharacter: ec, originalHash: hash, replacement: result.replacementText)
+                switch outcome {
+                case .accepted:
+                    let filename = URL(string: uri)?.lastPathComponent ?? context.filePath ?? "selected file"
+                    let region = "L\(sl + 1):\(sc + 1)–L\(el + 1):\(ec + 1)"
+                    let before = context.selection.replacingOccurrences(of: "\n", with: " ↵ ")
+                    let after = result.replacementText.replacingOccurrences(of: "\n", with: " ↵ ")
+                    viewModel.appendPersistedMessage(ChatMessage(content: "Edit applied successfully\n\nFile: \(filename)\nRegion: \(region)\n\nBefore: `\(before)`\nAfter: `\(after)`\n\nStatus: Accepted and applied in VS Code.", isUser: false))
+                case .rejected(let reason): viewModel.appendPersistedMessage(ChatMessage(content: "Edit rejected in VS Code: \(reason)", isUser: false)); viewModel.prompt = instruction
+                case .cancelled: viewModel.appendPersistedMessage(ChatMessage(content: "Edit cancelled. No changes were applied.", isUser: false)); viewModel.prompt = instruction
+                case .stale(let reason): viewModel.appendPersistedMessage(ChatMessage(content: "Edit became stale: \(reason)", isUser: false)); viewModel.prompt = instruction
+                case .timedOut: viewModel.appendPersistedMessage(ChatMessage(content: "Edit timed out while waiting for VS Code approval. VS Code was asked to release the pending proposal; the final document state was not confirmed.", isUser: false)); viewModel.prompt = instruction
+                case .failed(let reason): viewModel.appendPersistedMessage(ChatMessage(content: "Edit failed: \(reason)\nNo changes were applied.", isUser: false)); viewModel.prompt = instruction
+                }
+            } catch {
+                viewModel.prompt = instruction
+                viewModel.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func editorIdentity(_ context: VSCodeContext) -> String {
         "\(context.workspaceRoot)|\(context.filePath ?? "(untitled)")|\(context.selection.isEmpty ? "document" : "selection")"
+    }
+
+    private func cancelEditorMode() {
+        vscodeIntegration.cancelPendingProposal()
+        editorContextAttached = false
+        editorContextIdentity = nil
+        editingContext = nil
+        composerMode = .normal
     }
 
     @ViewBuilder private func artifactCards(_ artifacts: [GeneratedArtifact]) -> some View {
@@ -296,7 +406,7 @@ struct ContentView: View {
                         Image(systemName: context.selection.isEmpty ? "doc.text" : "text.quote")
                         Text("VS Code · \(context.filePath?.split(separator: "/").last.map(String.init) ?? "untitled") · \(context.language ?? "unknown")").font(.caption).lineLimit(1)
                         Spacer(); Text(context.selection.isEmpty ? "document" : "selection").font(.caption2).foregroundStyle(.secondary)
-                        Button { editorContextAttached = false; editorContextIdentity = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("Remove VS Code context")
+                        Button { vscodeIntegration.cancelPendingProposal(); editorContextAttached = false; editorContextIdentity = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("Remove VS Code context")
                     }.padding(8).background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
                 ForEach(viewModel.attachmentGroups) { group in
@@ -336,6 +446,16 @@ struct ContentView: View {
                         .help(context.selection.isEmpty ? "Attach VS Code document" : "Attach VS Code selection")
                         .accessibilityLabel(context.selection.isEmpty ? "Attach VS Code document" : "Attach VS Code selection")
                     }
+                    if let context = vscodeIntegration.context, !context.selection.isEmpty, !editorContextAttached {
+                        Button { editingContext = context; composerMode = .editSelection; viewModel.clearSelectedArtifact() } label: { Image(systemName: "pencil.and.outline") }.buttonStyle(.plain).disabled(viewModel.isGenerating).help("Edit selected VS Code source").accessibilityLabel("Edit Selection")
+                    }
+                    if let context = vscodeIntegration.context, !context.selection.isEmpty, editorContextAttached, composerMode != .editSelection {
+                        Button { editingContext = context; composerMode = .editSelection; viewModel.clearSelectedArtifact() } label: { Image(systemName: "pencil.and.outline") }.buttonStyle(.plain).disabled(viewModel.isGenerating).help("Edit selected VS Code source").accessibilityLabel("Edit Selection")
+                    }
+                    if composerMode == .editSelection, let context = vscodeIntegration.context {
+                        Label("Editing \(URL(fileURLWithPath: context.filePath ?? "selection").lastPathComponent)", systemImage: "pencil.and.outline").font(.caption)
+                        Button("Cancel") { cancelEditorMode() }.buttonStyle(.borderless)
+                    }
                     Spacer()
 
                     Button {
@@ -347,13 +467,14 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .keyboardShortcut(.return, modifiers: .command)
                     .disabled(
-                        viewModel.isGenerating ||
-                        !viewModel.isModelAvailable ||
+                        viewModel.isGenerating || isEditingSelection ||
+                        !composerEditSubmissionIsEnabled(mode: composerMode, modelAvailable: viewModel.isModelAvailable) ||
                         viewModel.prompt.trimmingCharacters(
                             in: .whitespacesAndNewlines
                         ).isEmpty
                     )
                     .help("Send message (Command + Return)")
+                    if isEditingSelection { ProgressView().controlSize(.small).help("Editing selected VS Code source") }
                 }
             }
             .padding(16)
@@ -415,7 +536,7 @@ struct ContentView: View {
             if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor); self.pasteMonitor = nil }
         }
         .onChange(of: vscodeIntegration.context) { _, context in
-            if context == nil { editorContextAttached = false; editorContextIdentity = nil }
+            if context == nil { cancelEditorMode() }
         }
     }
 
@@ -453,6 +574,8 @@ struct ContentView: View {
             do {
                 let fresh = try await vscodeIntegration.requestFreshContext()
                 editorContextAttached = true
+                composerMode = .readOnlyEditor
+                editingContext = nil
                 editorContextIdentity = editorIdentity(fresh)
             } catch {
                 viewModel.errorMessage = error.localizedDescription

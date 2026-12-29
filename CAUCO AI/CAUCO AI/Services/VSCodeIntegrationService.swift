@@ -3,6 +3,7 @@ import Network
 import Combine
 import AppKit
 import os
+import CryptoKit
 
 struct VSCodeContext: Codable, Equatable {
     let workspaceName: String
@@ -11,6 +12,23 @@ struct VSCodeContext: Codable, Equatable {
     let language: String?
     let selection: String
     let document: String
+    let documentURI: String?
+    let documentVersion: Int?
+    let selectionStartLine: Int?
+    let selectionStartCharacter: Int?
+    let selectionEndLine: Int?
+    let selectionEndCharacter: Int?
+
+    init(workspaceName: String, workspaceRoot: String, filePath: String?, language: String?, selection: String, document: String, documentURI: String? = nil, documentVersion: Int? = nil, selectionStartLine: Int? = nil, selectionStartCharacter: Int? = nil, selectionEndLine: Int? = nil, selectionEndCharacter: Int? = nil) {
+        self.workspaceName = workspaceName; self.workspaceRoot = workspaceRoot; self.filePath = filePath; self.language = language; self.selection = selection; self.document = document
+        self.documentURI = documentURI; self.documentVersion = documentVersion; self.selectionStartLine = selectionStartLine; self.selectionStartCharacter = selectionStartCharacter; self.selectionEndLine = selectionEndLine; self.selectionEndCharacter = selectionEndCharacter
+    }
+
+    private enum CodingKeys: String, CodingKey { case workspaceName, workspaceRoot, filePath, language, selection, document, documentURI, documentVersion, selectionStartLine, selectionStartCharacter, selectionEndLine, selectionEndCharacter }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(workspaceName: try c.decode(String.self, forKey: .workspaceName), workspaceRoot: try c.decode(String.self, forKey: .workspaceRoot), filePath: try c.decodeIfPresent(String.self, forKey: .filePath), language: try c.decodeIfPresent(String.self, forKey: .language), selection: try c.decode(String.self, forKey: .selection), document: try c.decode(String.self, forKey: .document), documentURI: try c.decodeIfPresent(String.self, forKey: .documentURI), documentVersion: try c.decodeIfPresent(Int.self, forKey: .documentVersion), selectionStartLine: try c.decodeIfPresent(Int.self, forKey: .selectionStartLine), selectionStartCharacter: try c.decodeIfPresent(Int.self, forKey: .selectionStartCharacter), selectionEndLine: try c.decodeIfPresent(Int.self, forKey: .selectionEndLine), selectionEndCharacter: try c.decodeIfPresent(Int.self, forKey: .selectionEndCharacter))
+    }
 
     var chatAttachment: ChatAttachment {
         let selected = !selection.isEmpty
@@ -24,6 +42,25 @@ struct VSCodeContext: Codable, Equatable {
 
 @MainActor
 final class VSCodeIntegrationService: ObservableObject {
+    enum EditProposalOutcome: Equatable {
+        case accepted, rejected(String), cancelled, stale(String), timedOut, failed(String)
+    }
+    struct PendingEditorProposal {
+        let id: UUID
+        let conversationID: UUID
+        let connectionGeneration: UUID
+        let documentURI: String
+        let documentVersion: Int
+        let startLine: Int
+        let startCharacter: Int
+        let endLine: Int
+        let endCharacter: Int
+        let originalTextHash: String
+        let replacementText: String
+        let continuation: CheckedContinuation<EditProposalOutcome, Never>
+        var terminal = false
+        var timeoutTask: Task<Void, Never>?
+    }
     private let sendLogger = Logger(subsystem: "com.cauco.ai", category: "EditorSend")
     @Published private(set) var status = "Disconnected"
     @Published private(set) var pairingCode = ""
@@ -38,6 +75,7 @@ final class VSCodeIntegrationService: ObservableObject {
     private var automaticPairingRequested = false
     private var authenticatedConnection: NWConnection?
     private var pendingRequest: (id: UUID, continuation: CheckedContinuation<VSCodeContext, Error>, task: Task<Void, Never>)?
+    private var pendingProposal: PendingEditorProposal?
     private var connectionGeneration = UUID()
     private let requestTimeout: Duration = .seconds(8)
 
@@ -81,11 +119,36 @@ final class VSCodeIntegrationService: ObservableObject {
 
     func stop() {
         finishPending(.failure(VSCodeIntegrationError.disconnected))
+        cancelPendingProposal()
         connectionGeneration = UUID()
         connection?.cancel(); connection = nil
         authenticatedConnection = nil
         listener?.cancel(); listener = nil
         port = nil; pairingCode = ""; context = nil; token = ""; receiveBuffer = Data(); automaticPairingRequested = false; status = "Disconnected"
+    }
+
+    func cancelPendingProposal() {
+        guard var proposal = pendingProposal, !proposal.terminal else { pendingProposal = nil; return }
+        send(["type": "cancel_proposal", "requestId": proposal.id.uuidString])
+        proposal.terminal = true; proposal.timeoutTask?.cancel(); proposal.continuation.resume(returning: .cancelled); pendingProposal = nil
+    }
+
+    nonisolated static func shouldCancelExpiredProposal(activeID: UUID?, activeGeneration: UUID?, expiredID: UUID, expiredGeneration: UUID) -> Bool {
+        activeID == expiredID && activeGeneration == expiredGeneration
+    }
+
+    func proposeEdit(conversationID: UUID, uri: String, version: Int, startLine: Int, startCharacter: Int, endLine: Int, endCharacter: Int, originalHash: String, replacement: String) async -> EditProposalOutcome {
+        guard authenticatedConnection != nil, pendingProposal == nil else { sendLogger.error("proposal rejected before send: busy or disconnected"); return .failed("VS Code is not ready for another edit.") }
+        let id = UUID(); let generation = connectionGeneration
+        return await withCheckedContinuation { continuation in
+            let timeout = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(120)); guard !Task.isCancelled else { return }; self?.expireProposal(id: id, generation: generation)
+            }
+            pendingProposal = PendingEditorProposal(id: id, conversationID: conversationID, connectionGeneration: generation, documentURI: uri, documentVersion: version, startLine: startLine, startCharacter: startCharacter, endLine: endLine, endCharacter: endCharacter, originalTextHash: originalHash, replacementText: replacement, continuation: continuation, timeoutTask: timeout)
+            send(["type": "edit_proposal", "requestId": id.uuidString, "documentURI": uri, "documentVersion": String(version), "startLine": String(startLine), "startCharacter": String(startCharacter), "endLine": String(endLine), "endCharacter": String(endCharacter), "originalHash": originalHash, "replacementText": replacement]) { [weak self] error in
+                if let error { self?.sendLogger.error("proposal send failed requestId=\(id.uuidString, privacy: .public) error=\(String(describing: error), privacy: .public)"); self?.finishProposal(.failed("Unable to send the edit proposal to VS Code.")) }
+            }
+        }
     }
 
     func connectAutomatically() {
@@ -121,7 +184,7 @@ final class VSCodeIntegrationService: ObservableObject {
         status = "Requesting editor context…"
     }
 
-    func requestFreshContext() async throws -> VSCodeContext {
+    func requestFreshContext(target: VSCodeContext? = nil) async throws -> VSCodeContext {
         sendLogger.info("requestFreshContext auth=\(self.authenticatedConnection != nil, privacy: .public)")
         guard authenticatedConnection != nil else { throw VSCodeIntegrationError.disconnected }
         return try await withCheckedThrowingContinuation { continuation in
@@ -135,7 +198,14 @@ final class VSCodeIntegrationService: ObservableObject {
                 self?.finishPending(.failure(VSCodeIntegrationError.timedOut))
             }
             pendingRequest = (id, continuation, task)
-            send(["type": "context_request", "requestId": id.uuidString]) { [weak self] error in
+            var payload = ["type": "context_request", "requestId": id.uuidString]
+            if let target, let uri = target.documentURI, let version = target.documentVersion,
+               let sl = target.selectionStartLine, let sc = target.selectionStartCharacter,
+               let el = target.selectionEndLine, let ec = target.selectionEndCharacter {
+                let hash = SHA256.hash(data: Data(target.selection.utf8)).map { String(format: "%02x", $0) }.joined()
+                payload.merge(["targetURI": uri, "targetVersion": String(version), "startLine": String(sl), "startCharacter": String(sc), "endLine": String(el), "endCharacter": String(ec), "originalHash": hash]) { _, new in new }
+            }
+            send(payload) { [weak self] error in
                 guard let self, let error else { return }
                 self.finishPending(.failure(VSCodeIntegrationError.sendFailed(error.localizedDescription)))
             }
@@ -158,7 +228,7 @@ final class VSCodeIntegrationService: ObservableObject {
                 if case .ready = state {
                     self.status = "Validating VS Code connection…"
                     self.send(["type": "context_request", "requestId": UUID().uuidString])
-                    self.receive(on: candidate!)
+                    self.receive(on: candidate!, generation: generation)
                 }
                 if case .failed = state { self.failConnection(candidate!, error: .disconnected) }
             }
@@ -166,7 +236,7 @@ final class VSCodeIntegrationService: ObservableObject {
         candidate.start(queue: .main)
     }
 
-    private func receive(on connection: NWConnection) {
+    private func receive(on connection: NWConnection, generation: UUID) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: maxMessageBytes) { [weak self, weak connection] data, _, isComplete, error in
             Task { @MainActor in
                 guard let self, let connection, self.connection === connection else { return }
@@ -197,11 +267,39 @@ final class VSCodeIntegrationService: ObservableObject {
                                 self.finishPending(.success(context))
                             }
                         }
+                        if message.type == "context", message.status == "error", let requestID = message.requestId, let id = UUID(uuidString: requestID), self.pendingRequest?.id == id {
+                            self.finishPending(.failure(NSError(domain: "CAUCO VS Code", code: 1, userInfo: [NSLocalizedDescriptionKey: message.error ?? "The attached VS Code document is unavailable."])))
+                        }
+                        if message.type == "edit_result", let requestID = message.requestId, let id = UUID(uuidString: requestID), self.pendingProposal?.id == id, self.pendingProposal?.connectionGeneration == generation {
+                            let outcome: EditProposalOutcome
+                            switch message.status {
+                            case "accepted": outcome = .accepted
+                            case "rejected": outcome = .rejected(message.error ?? message.message ?? "VS Code rejected the edit.")
+                            case "cancelled": outcome = .cancelled
+                            case "stale": outcome = .stale(message.error ?? message.message ?? "The VS Code document changed.")
+                            case "failed": outcome = .failed(message.error ?? "VS Code failed to apply the edit.")
+                            default: outcome = .failed(message.error ?? "VS Code returned an unknown edit result.")
+                            }
+                            self.finishProposal(outcome)
+                        }
                     }
                 }
-                if !isComplete, error == nil { self.receive(on: connection) } else if self.connection === connection { self.failConnection(connection, error: .disconnected) }
+                if !isComplete, error == nil { self.receive(on: connection, generation: generation) } else if self.connection === connection { self.failConnection(connection, error: .disconnected) }
             }
         }
+    }
+
+    private func finishProposal(_ outcome: EditProposalOutcome) {
+        guard var proposal = pendingProposal, !proposal.terminal else { return }
+        proposal.terminal = true; proposal.timeoutTask?.cancel(); proposal.continuation.resume(returning: outcome); pendingProposal = nil
+    }
+
+    private func expireProposal(id: UUID, generation: UUID) {
+        guard let proposal = pendingProposal,
+              Self.shouldCancelExpiredProposal(activeID: proposal.id, activeGeneration: proposal.connectionGeneration, expiredID: id, expiredGeneration: generation),
+              !proposal.terminal else { return }
+        send(["type": "cancel_proposal", "requestId": id.uuidString])
+        finishProposal(.timedOut)
     }
 
     private func send(_ payload: [String: String], completion: @escaping (Error?) -> Void = { _ in }) {
@@ -235,8 +333,11 @@ final class VSCodeIntegrationService: ObservableObject {
         let token: String
         let requestId: String?
         let context: VSCodeContext?
+        let status: String?
+        let error: String?
+        let message: String?
 
-        private enum CodingKeys: String, CodingKey { case type, token, requestId, requestID, context }
+        private enum CodingKeys: String, CodingKey { case type, token, requestId, requestID, context, status, error, message }
 
         init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -245,7 +346,7 @@ final class VSCodeIntegrationService: ObservableObject {
             let lower = try values.decodeIfPresent(String.self, forKey: .requestId)
             let upper = try values.decodeIfPresent(String.self, forKey: .requestID)
             requestId = lower ?? upper
-            context = try values.decodeIfPresent(VSCodeContext.self, forKey: .context)
+            context = try values.decodeIfPresent(VSCodeContext.self, forKey: .context); status = try values.decodeIfPresent(String.self, forKey: .status); error = try values.decodeIfPresent(String.self, forKey: .error); message = try values.decodeIfPresent(String.self, forKey: .message)
         }
     }
     // This token is transported in a vscode:// query string.  URLSearchParams

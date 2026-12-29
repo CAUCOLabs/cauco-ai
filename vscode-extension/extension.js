@@ -1,14 +1,23 @@
 const vscode = require('vscode');
 const net = require('net');
+const crypto = require('crypto');
 
 let socket;
 let token;
 let output;
+let proposal;
+const proposalScheme = 'cauco-proposal';
 
 function activate(context) {
   output = vscode.window.createOutputChannel('CAUCO AI Local Context');
   output.appendLine('Activated');
   context.subscriptions.push(output);
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(proposalScheme, { provideTextDocumentContent(uri) { return proposal && uri.toString() === proposal.uri ? proposal.proposedDocument : ''; } }));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(document => {
+    if (proposal && document.uri.toString() === proposal.documentURI) {
+      sendResult(socket, proposal.id, 'stale', 'Document closed.'); proposal = undefined;
+    }
+  }));
   context.subscriptions.push(vscode.commands.registerCommand('cauco.connect', connect));
   context.subscriptions.push(vscode.commands.registerCommand('cauco.disconnect', disconnect));
   context.subscriptions.push(vscode.window.registerUriHandler({ handleUri(uri) {
@@ -42,8 +51,17 @@ async function connect(endpoint, suppliedToken) {
       if (request.type === 'context_request') {
         const requestId = request.requestId ?? request.requestID;
         output.appendLine(`Context request received requestId=${requestId || '(none)'}`);
-        sendContext(currentSocket, requestId);
+        try { sendContext(currentSocket, requestId, request); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          output.appendLine(`Context exception requestId=${requestId || '(none)'}: ${message}`);
+          sendContextError(currentSocket, requestId, 'Unable to retrieve the requested VS Code context.');
+        }
       }
+      else if (request.type === 'edit_proposal') {
+        receiveProposal(currentSocket, request).catch(error => failProposal(currentSocket, request, error));
+      }
+      else if (request.type === 'cancel_proposal' && proposal && request.requestId === proposal.id) proposal = undefined;
       else output.appendLine(`Ignored request: ${request.type || 'unknown'}`);
     }
   });
@@ -53,6 +71,7 @@ async function connect(endpoint, suppliedToken) {
   });
   currentSocket.on('close', () => {
     if (socket !== currentSocket) return;
+    proposal = undefined;
     socket = undefined;
     vscode.window.setStatusBarMessage('CAUCO AI disconnected', 3000);
     output.appendLine('Disconnected');
@@ -60,18 +79,32 @@ async function connect(endpoint, suppliedToken) {
   currentSocket.on('connect', () => { vscode.window.setStatusBarMessage('CAUCO AI connected', 3000); output.appendLine('Connected'); });
 }
 
-function sendContext(connection, requestId) {
+function sendContext(connection, requestId, request = {}) {
   if (!connection || connection !== socket) return;
   if (typeof requestId !== 'string' || requestId.length === 0) {
     output.appendLine('Context request rejected: missing requestId');
     return;
   }
-  const editor = vscode.window.activeTextEditor;
-  const document = editor && editor.document;
+  let editor = vscode.window.activeTextEditor;
+  let document = editor && editor.document;
+  let selection = editor ? document.getText(editor.selection) : '';
+  if (request.targetURI) {
+    const coordinates = ['startLine', 'startCharacter', 'endLine', 'endCharacter'].map(key => Number(request[key]));
+    if (coordinates.some(value => !Number.isInteger(value) || value < 0) || !Number.isInteger(Number(request.targetVersion)) || typeof request.originalHash !== 'string') return sendContextError(connection, requestId, 'The targeted VS Code request is malformed.');
+    document = vscode.workspace.textDocuments.find(item => item.uri.toString() === request.targetURI);
+    if (!document) return sendContextError(connection, requestId, 'The attached VS Code document is closed.');
+    const targetRange = new vscode.Range(coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
+    if (!document.validatePosition(targetRange.start).isEqual(targetRange.start) || !document.validatePosition(targetRange.end).isEqual(targetRange.end) || targetRange.isEmpty) return sendContextError(connection, requestId, 'The attached VS Code range is invalid.');
+    if (document.version !== Number(request.targetVersion)) return sendContextError(connection, requestId, 'The attached VS Code document changed. Attach the selection again.');
+    selection = document.getText(targetRange);
+    if (crypto.createHash('sha256').update(selection, 'utf8').digest('hex') !== request.originalHash) return sendContextError(connection, requestId, 'The attached VS Code selection changed. Attach it again.');
+    editor = undefined;
+  }
   const workspace = document ? vscode.workspace.getWorkspaceFolder(document.uri) : undefined;
-  const selection = editor ? document.getText(editor.selection) : '';
+  const range = editor ? editor.selection : undefined;
   const payload = { type: 'context', token, requestId, context: {
-    workspaceName: workspace ? workspace.name : '', workspaceRoot: workspace ? workspace.uri.fsPath : '',
+    workspaceName: workspace ? workspace.name : '', workspaceRoot: workspace ? workspace.uri.fsPath : '', documentURI: document ? document.uri.toString() : null, documentVersion: document ? document.version : null,
+    selectionStartLine: range ? range.start.line : request.targetURI ? Number(request.startLine) : null, selectionStartCharacter: range ? range.start.character : request.targetURI ? Number(request.startCharacter) : null, selectionEndLine: range ? range.end.line : request.targetURI ? Number(request.endLine) : null, selectionEndCharacter: range ? range.end.character : request.targetURI ? Number(request.endCharacter) : null,
     filePath: document ? document.uri.fsPath : null, language: document ? document.languageId : null,
     selection, document: document ? document.getText() : ''
   }};
@@ -84,6 +117,59 @@ function sendContext(connection, requestId) {
   });
 }
 
-function disconnect() { if (socket) { socket.destroy(); socket = undefined; } token = undefined; }
+function sendContextError(connection, requestId, error) {
+  output.appendLine(`Context rejected requestId=${requestId}: ${error}`);
+  connection.write(JSON.stringify({ type: 'context', token, requestId, status: 'error', error }) + '\n');
+}
+
+async function receiveProposal(connection, request) {
+  const requestId = request.requestId;
+  output.appendLine(`Proposal received requestId=${requestId}`);
+  if (proposal) return sendResult(connection, request.requestId, 'rejected', 'Another edit proposal is already pending.');
+  const document = vscode.workspace.textDocuments.find(item => item.uri.toString() === request.documentURI);
+  const uri = document && document.uri.toString();
+  const valid = document && request.documentURI === uri && document.version === Number(request.documentVersion) && document.uri.scheme === 'file';
+  if (!valid) { output.appendLine(`Proposal validation failed requestId=${requestId}`); return sendResult(connection, request.requestId, 'stale', 'Document changed or unsupported.'); }
+  const range = new vscode.Range(Number(request.startLine), Number(request.startCharacter), Number(request.endLine), Number(request.endCharacter));
+  if (!document.validatePosition(range.start).isEqual(range.start) || !document.validatePosition(range.end).isEqual(range.end) || range.isEmpty) { output.appendLine(`Proposal validation failed requestId=${requestId}`); return sendResult(connection, request.requestId, 'rejected', 'Invalid or empty selection.'); }
+  const original = document.getText(range);
+  if (crypto.createHash('sha256').update(original, 'utf8').digest('hex') !== request.originalHash) { output.appendLine(`Proposal selection hash failed requestId=${requestId}`); return sendResult(connection, request.requestId, 'stale', 'Selected text changed.'); }
+  const proposedDocument = document.getText().slice(0, document.offsetAt(range.start)) + request.replacementText + document.getText().slice(document.offsetAt(range.end));
+  const proposalURI = `${proposalScheme}:/${encodeURIComponent(request.requestId)}?document=${encodeURIComponent(uri)}`;
+  proposal = { id: request.requestId, uri: proposalURI, documentURI: uri, documentVersion: Number(request.documentVersion), range, originalHash: request.originalHash, replacementText: request.replacementText, proposedDocument, connection, consumed: false };
+  const pending = proposal;
+  output.appendLine(`Proposal opening diff requestId=${requestId}`);
+  await vscode.commands.executeCommand('vscode.diff', document.uri, vscode.Uri.parse(proposalURI), 'CAUCO AI Proposed Edit');
+  if (proposal !== pending || pending.connection !== connection || connection !== socket) return;
+  const choice = await vscode.window.showInformationMessage('CAUCO AI proposed an edit.', 'Accept', 'Reject');
+  output.appendLine(`Proposal user decision requestId=${requestId} decision=${choice || 'dismissed'}`);
+  if (proposal !== pending || pending.connection !== connection || connection !== socket) return;
+  if (choice !== 'Accept') { if (proposal === pending) proposal = undefined; sendResult(connection, request.requestId, 'rejected', 'Rejected by user.'); return; }
+  const current = vscode.workspace.textDocuments.find(item => item.uri.toString() === pending.documentURI);
+  if (!current || current.uri.scheme !== 'file' || current.version !== pending.documentVersion || !current.validatePosition(pending.range.start).isEqual(pending.range.start) || !current.validatePosition(pending.range.end).isEqual(pending.range.end) || crypto.createHash('sha256').update(current.getText(pending.range), 'utf8').digest('hex') !== pending.originalHash) { if (proposal === pending) proposal = undefined; return sendResult(connection, request.requestId, 'stale', 'Document changed before acceptance.'); }
+  if (proposal !== pending || pending.consumed || pending.connection !== connection || connection !== socket) return;
+  pending.consumed = true;
+  const edit = new vscode.WorkspaceEdit(); edit.replace(current.uri, pending.range, pending.replacementText);
+  output.appendLine(`Proposal applying edit requestId=${requestId}`);
+  const applied = await vscode.workspace.applyEdit(edit);
+  if (proposal === pending) proposal = undefined;
+  output.appendLine(`Proposal terminal requestId=${requestId} status=${applied ? 'accepted' : 'failed'}`);
+  sendResult(connection, request.requestId, applied ? 'accepted' : 'failed', applied ? '' : 'VS Code rejected the edit.');
+}
+
+function failProposal(connection, request, error) {
+  const requestId = request.requestId;
+  const message = error instanceof Error ? error.message : String(error);
+  output.appendLine(`Proposal exception requestId=${requestId}: ${message}`);
+  if (proposal && proposal.id === requestId) proposal = undefined;
+  sendResult(connection, requestId, 'failed', 'Unable to complete the proposed edit.');
+}
+
+function sendResult(connection, requestId, status, message) {
+  output.appendLine(`Proposal result requestId=${requestId} status=${status}`);
+  connection.write(JSON.stringify({ type: 'edit_result', token, requestId, status, message }) + '\n');
+}
+
+function disconnect() { proposal = undefined; if (socket) { socket.destroy(); socket = undefined; } token = undefined; }
 function deactivate() { disconnect(); }
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, __test: { receiveProposal, sendContext, setSocket(connection) { socket = connection; }, setOutput(channel) { output = channel; }, cancelProposal(id) { if (proposal && proposal.id === id) proposal = undefined; } } };

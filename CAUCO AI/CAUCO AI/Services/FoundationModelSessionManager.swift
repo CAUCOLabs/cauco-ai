@@ -30,6 +30,10 @@ final class FoundationModelSessionManager {
         @Guide(description: "A safe filename for the revised source artifact, preserving the original extension.") var filename: String
         @Guide(description: "The complete revised raw source. Preserve all unchanged content and functionality. Do not use Markdown fences or explanatory prose.") var sourceText: String
     }
+    @Generable
+    struct RegionReplacementResponse: Codable, Sendable {
+        @Guide(description: "Only the complete replacement source for the selected region. Preserve required syntax. Return an empty string only when the user explicitly requests deletion. Do not include Markdown fences or commentary.") var replacementText: String
+    }
     struct PreparedPrompt: Equatable, Sendable {
         let conversationID: UUID
         let sessionID: UUID
@@ -338,6 +342,12 @@ final class FoundationModelSessionManager {
         let admitted = try await preparedPrompt(for: conversationID, prompt: prompt, prepared: prepared)
         return try await session.respond(to: admitted.prompt, generating: SourceRevisionResponse.self,
                                          options: GenerationOptions(maximumResponseTokens: nil, toolCallingMode: .disallowed)).content
+    }
+
+    func generateRegionReplacement(for conversationID: UUID, prompt: String) async throws -> RegionReplacementResponse {
+        let session = try requireSession(for: conversationID)
+        let prepared = try await preparePrompt(for: conversationID, prompt: prompt, reservedGenerationTokens: 1024)
+        return try await session.respond(to: prepared.prompt, generating: RegionReplacementResponse.self, options: GenerationOptions(maximumResponseTokens: 2048, toolCallingMode: .disallowed)).content
     }
 
     /// Compacts once if needed and validates the exact session state that will be used by streamResponse.
