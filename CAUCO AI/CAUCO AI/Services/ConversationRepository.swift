@@ -84,6 +84,9 @@ final class ConversationRepository {
     }
 
     func fetchTranscript(conversationID: UUID) throws -> Data? { try requireConversation(id: conversationID).transcriptData }
+    func resolveHistorical(input: String, artifactsFor: (UUID) -> [GeneratedArtifact]) throws -> HistoricalConversationResolution {
+        try HistoricalConversationRetrieval.resolve(input: input, conversations: fetchConversations(), messagesFor: { try fetchMessages(conversationID: $0) }, artifactsFor: artifactsFor)
+    }
     func save() throws {
         do {
             try modelContext.save()
