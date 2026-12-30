@@ -8,6 +8,10 @@ CAUCO AI is a native macOS assistant powered by Apple Foundation Models. It brin
 
 **Status:** Developer Preview --- under active development.
 
+[![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/CAUCOLabs.cauco-ai-connect?label=VS%20Code%20Marketplace)](https://marketplace.visualstudio.com/items?itemName=CAUCOLabs.cauco-ai-connect)
+
+CAUCO AI Connect is officially available on the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=CAUCOLabs.cauco-ai-connect).
+
 ![CAUCO AI application overview](docs/screenshots/overview.png)
 
 ## Features
@@ -30,13 +34,21 @@ Generate downloadable files directly from a conversation and save them locally.
 
 ### VS Code integration
 
-Connect CAUCO AI to VS Code, attach an active document or selection, and ask questions about the source code without leaving your local development environment.
+Connect CAUCO AI to VS Code, attach an active document or selection, and ask questions about the source code without leaving your local development environment. The integration automatically synchronizes the active editor and selection, including unsaved editor content, for analysis in CAUCO AI. It also supports controlled selection editing: CAUCO AI proposes a validated change, and the user explicitly approves whether to apply it.
 
 ![VS Code editor context integration](docs/screenshots/vscode-integration.png)
 
-## Download
+## Download and VS Code installation
 
-The current v0.1.0 Developer Preview is available as source code under the Apache License 2.0. A signed and notarized macOS DMG is planned for a future release once Developer ID signing and notarization are available.
+The current v0.1.0 Developer Preview native application is available as source code under the Apache License 2.0. A signed and notarized macOS DMG is planned for a future release once Developer ID signing and notarization are available.
+
+Install CAUCO AI Connect from the VS Code Extensions panel by searching for **CAUCO AI Connect**, published by CAUCO Labs. You can also install it from the command line:
+
+``` bash
+code --install-extension CAUCOLabs.cauco-ai-connect
+```
+
+The extension requires a compatible native CAUCO AI build from this current repository. The original v0.1.0 native application release predates this integration and is not compatible with CAUCO AI Connect.
 
 ## Requirements
 
@@ -48,6 +60,7 @@ The current v0.1.0 Developer Preview is available as source code under the Apach
 -   Xcode with an SDK that supports the macOS 27.3 deployment target, for building
     from source.
 -   VS Code for optional editor integration.
+-   CAUCO AI Connect for VS Code, installed from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=CAUCOLabs.cauco-ai-connect).
 -   Local Python and TypeScript tooling for their respective source validation
     features.
 
@@ -72,12 +85,13 @@ The built application is placed in Xcode's DerivedData products directory. The
 Developer Preview does not currently include a DMG; public binary distribution
 will follow with Developer ID signing and notarization.
 
-The companion VS Code extension source is located in `vscode-extension/`. Install
-the extension through your normal VS Code extension workflow, then use CAUCO AI's
-VS Code connection control to start pairing. The app supplies a loopback endpoint
-and session token; the extension connects only to `127.0.0.1` and sends the active
-document, selection and workspace metadata after authentication. A packaged
-extension is not currently published.
+The companion VS Code extension source is located in `vscode-extension/`. After
+installing CAUCO AI Connect, use CAUCO AI's VS Code connection control to start
+pairing. The app supplies an authenticated loopback endpoint and session token;
+the extension connects only to `127.0.0.1` and synchronizes the active document,
+selection and workspace metadata after authentication. Workspace authorization is
+required before edits can be applied, and edits are limited to an explicitly
+authorized selection or workspace according to the permission chosen in CAUCO AI.
 
 ## Architecture
 
@@ -120,20 +134,20 @@ Local processing is not a guarantee of absolute security. Review generated conte
 -   Generated documents may omit requested content or contain factual and formatting
     errors.
 -   Static validation does not establish runtime correctness or software safety.
--   VS Code integration currently focuses on reading editor context; controlled code
-    editing is planned.
+-   VS Code editing is controlled and requires explicit workspace authorization and
+    user approval for a proposed selection change.
 -   Public distribution and compatibility across supported Mac configurations are
     still being prepared.
 
 ## Roadmap
 
--   Controlled code editing with diff review and explicit user approval.
 -   Improved project context retrieval and long-running development workflows.
 -   More reliable document generation and source code assistance.
 -   Expanded image understanding and local integrations.
 -   Improved release packaging, compatibility testing and documentation.
 
-These are planned directions, not currently available features.
+The directions above are planned improvements; the controlled VS Code editing
+workflow described above is currently available.
 
 ## Contributing
 
