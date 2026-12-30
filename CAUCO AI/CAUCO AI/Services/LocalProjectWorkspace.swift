@@ -34,7 +34,7 @@ struct LocalProjectWorkspace {
     static let maxTotalBytes: Int64 = 100_000_000
     static let bookmarkKey = "CAUCO AI.localProjectBookmark"
     static let projectIDKey = "CAUCO AI.localProjectID"
-    static let excludedDirectories: Set<String> = [".git", ".svn", ".hg", "node_modules", "Pods", "DerivedData", "build", ".build", "dist", "out", "target", ".swiftpm", ".cache", "__pycache__"]
+    static let excludedDirectories: Set<String> = [".git", ".svn", ".hg", "_local", "node_modules", "Pods", "DerivedData", "build", ".build", "dist", "out", "target", ".swiftpm", ".cache", "__pycache__"]
     static let sensitiveNames: Set<String> = [".env", ".env.local", ".env.production", "id_rsa", "id_ed25519", "credentials", "credentials.json", "secrets.json"]
     static let binaryExtensions: Set<String> = ["app", "dylib", "framework", "o", "a", "so", "bin", "exe", "png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "ico", "mp3", "mp4", "mov", "avi", "zip", "7z", "gz", "tar", "pdf"]
 
@@ -76,6 +76,7 @@ struct LocalProjectWorkspace {
     }
 
     func read(relativePath: String) throws -> ChatAttachment {
+        guard !Self.isExcludedPath(relativePath) else { throw LocalProjectWorkspaceError.traversalLimit }
         let url = try safeURL(relativePath)
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
         guard values.isSymbolicLink != true, values.isRegularFile == true,
@@ -87,11 +88,16 @@ struct LocalProjectWorkspace {
     }
 
     func safeURL(_ relativePath: String) throws -> URL {
+        guard !Self.isExcludedPath(relativePath) else { throw LocalProjectWorkspaceError.traversalLimit }
         let candidate = root.appendingPathComponent(relativePath).standardizedFileURL
         let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL
         let resolvedCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL
         guard resolvedCandidate.path == resolvedRoot.path || resolvedCandidate.path.hasPrefix(resolvedRoot.path + "/") else { throw LocalProjectWorkspaceError.outsideRoot }
         return resolvedCandidate
+    }
+
+    static func isExcludedPath(_ path: String) -> Bool {
+        path.split(separator: "/").contains { excludedDirectories.contains(String($0)) }
     }
 
     private func walk(_ directory: URL, relative: String, files: inout [ProjectFile], totalBytes: inout Int64) throws {

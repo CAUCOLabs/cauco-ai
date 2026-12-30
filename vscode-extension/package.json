@@ -1,9 +1,18 @@
 {
-  "name": "cauco-local-context",
-  "displayName": "CAUCO AI Local Context",
+  "name": "cauco-ai-connect",
+  "displayName": "CAUCO AI Connect",
+  "publisher": "CAUCOLabs",
+  "description": "Connect VS Code to the native CAUCO AI macOS app for private local context and controlled editing.",
   "version": "0.1.0",
+  "license": "Apache-2.0",
+  "icon": "icon.png",
+  "categories": ["Other", "Programming Languages"],
+  "keywords": ["CAUCO AI", "local AI", "editor context", "code editing"],
+  "galleryBanner": { "color": "#18212B", "theme": "dark" },
+  "repository": { "type": "git", "url": "https://github.com/CAUCOLabs/cauco-ai.git" },
+  "bugs": { "url": "https://github.com/CAUCOLabs/cauco-ai/issues" },
   "engines": { "vscode": "^1.80.0" },
   "activationEvents": ["onStartupFinished", "onUri"],
   "main": "extension.js",
-  "contributes": { "commands": [{ "command": "cauco.connect", "title": "CAUCO AI: Connect Local Context" }, { "command": "cauco.disconnect", "title": "CAUCO AI: Disconnect Local Context" }] }
+  "contributes": { "commands": [{ "command": "cauco.connect", "title": "CAUCO AI Connect: Connect" }, { "command": "cauco.disconnect", "title": "CAUCO AI Connect: Disconnect" }] }
 }

@@ -402,7 +402,10 @@ struct ContentView: View {
         case .readOnlyEditor:
             guard !isRefreshingEditorContext else { viewModel.errorMessage = "VS Code context is still refreshing. Try again."; return }
             Task { @MainActor in
-                do { viewModel.sendMessage(editorContext: try await vscodeIntegration.requestFreshContext(target: vscodeIntegration.context)) }
+                // Read-only analysis always follows the current editor. A cached context is
+                // only a UI attachment; passing it as a target turns an empty document
+                // selection into a strict (and invalid) range request.
+                do { viewModel.sendMessage(editorContext: try await vscodeIntegration.requestFreshContext()) }
                 catch { viewModel.errorMessage = error.localizedDescription }
             }
             return
@@ -433,8 +436,9 @@ struct ContentView: View {
         Task { @MainActor in
             defer { isEditingSelection = false; editProgressText = nil }
             do {
-                let context = try await vscodeIntegration.requestFreshContext(target: target ?? editingContext)
-                guard !context.selection.isEmpty,
+                // Metadata is intentionally content-free. Always re-read the live editor before editing.
+                let context = try await vscodeIntegration.requestFreshContext()
+                guard context.hasSelection,
                       let uri = context.documentURI, URL(string: uri)?.scheme == "file",
                       let version = context.documentVersion,
                       let sl = context.selectionStartLine, let sc = context.selectionStartCharacter,
@@ -456,7 +460,7 @@ struct ContentView: View {
                 guard result.replacementText.utf8.count <= 200_000 else { throw NSError(domain: "CAUCO AI Edit", code: 1, userInfo: [NSLocalizedDescriptionKey: "The proposed replacement is too large."]) }
                 guard result.replacementText != context.selection || instruction.range(of: #"(?i)\b(delete|remove|elimina|borrar|borra)\b"#, options: .regularExpression) != nil else { throw NSError(domain: "CAUCO AI Edit", code: 2, userInfo: [NSLocalizedDescriptionKey: "The proposed replacement does not change the selected text."]) }
                 editProgressText = "Waiting for approval in VS Code"
-                let outcome = await vscodeIntegration.proposeEdit(conversationID: viewModel.conversationID, uri: uri, version: version, startLine: sl, startCharacter: sc, endLine: el, endCharacter: ec, originalHash: hash, replacement: result.replacementText, permission: settings.vscodeEditPermission, authorizedWorkspaceRoot: settings.authorizedVSCodeWorkspaceRoot)
+                let outcome = await vscodeIntegration.proposeEdit(conversationID: viewModel.conversationID, uri: uri, version: version, startLine: sl, startCharacter: sc, endLine: el, endCharacter: ec, originalHash: hash, replacement: result.replacementText, permission: settings.vscodeEditPermission, authorizedWorkspaceRoot: settings.authorizedVSCodeWorkspaceRoot, freshWorkspaceRoot: context.workspaceRoot)
                 switch outcome {
                 case .accepted:
                     let filename = URL(string: uri)?.lastPathComponent ?? context.filePath ?? "selected file"
@@ -478,7 +482,7 @@ struct ContentView: View {
     }
 
     private func editorIdentity(_ context: VSCodeContext) -> String {
-        "\(context.workspaceRoot)|\(context.filePath ?? "(untitled)")|\(context.selection.isEmpty ? "document" : "selection")"
+        "\(context.workspaceRoot)|\(context.filePath ?? "(untitled)")|\(context.hasSelection ? "selection" : "document")"
     }
 
     private func cancelEditorMode() {
@@ -503,7 +507,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 12) {
                 if let context = vscodeIntegration.context {
                     let filename = context.filePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "VS Code"
-                    Text("VS Code · \(filename) · \(context.selection.isEmpty ? "document" : "selection")")
+                    Text("VS Code · \(filename) · \(context.hasSelection ? "selection" : "document")")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 Picker("VS Code editing", selection: Binding(get: { settings.vscodeEditPermission }, set: { newValue in
@@ -520,9 +524,9 @@ struct ContentView: View {
                 if !viewModel.pendingAttachments.isEmpty { attachmentLabels(viewModel.pendingAttachments, removable: true) }
                 if editorContextAttached, let context = vscodeIntegration.context {
                     HStack {
-                        Image(systemName: context.selection.isEmpty ? "doc.text" : "text.quote")
+                        Image(systemName: context.hasSelection ? "text.quote" : "doc.text")
                         Text("VS Code · \(context.filePath?.split(separator: "/").last.map(String.init) ?? "untitled") · \(context.language ?? "unknown")").font(.caption).lineLimit(1)
-                        Spacer(); Text(context.selection.isEmpty ? "document" : "selection").font(.caption2).foregroundStyle(.secondary)
+                        Spacer(); Text(context.hasSelection ? "selection" : "document").font(.caption2).foregroundStyle(.secondary)
                         Button { vscodeIntegration.cancelPendingProposal(); editorContextAttached = false; editorContextIdentity = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain).help("Remove VS Code context")
                     }.padding(8).background(.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
                 }
@@ -640,6 +644,7 @@ struct ContentView: View {
         }
         .onChange(of: vscodeIntegration.context) { _, context in
             if context == nil { cancelEditorMode() }
+            else if editorContextAttached { editorContextIdentity = context.map(editorIdentity) }
         }
     }
 

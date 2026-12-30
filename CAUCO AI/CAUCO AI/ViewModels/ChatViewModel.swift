@@ -429,8 +429,8 @@ final class ChatViewModel {
                 let editorAttachments = attachments.filter { $0.contentType == "com.cauco.vscode.editor-context" }
                 #if DEBUG
                 if let editorContext {
-                    let source = editorContext.selection.isEmpty ? editorContext.document : editorContext.selection
-                    Self.logger.debug("VSCODE_CONTEXT attachmentPresent=true sourcePath=\(editorContext.filePath ?? "(untitled)", privacy: .public) mode=\(editorContext.selection.isEmpty ? "document" : "selection", privacy: .public) sourceBytes=\(source.utf8.count, privacy: .public) sourceSHA256=\(Self.sourceSHA256(source), privacy: .public) projectRetrievalSkipped=true")
+                    let source = editorContext.hasSelection ? editorContext.selection : editorContext.document
+                    Self.logger.debug("VSCODE_CONTEXT attachmentPresent=true sourcePath=\(editorContext.filePath ?? "(untitled)", privacy: .public) mode=\(editorContext.hasSelection ? "selection" : "document", privacy: .public) sourceBytes=\(source.utf8.count, privacy: .public) sourceSHA256=\(Self.sourceSHA256(source), privacy: .public) projectRetrievalSkipped=true")
                 } else {
                     Self.logger.debug("VSCODE_CONTEXT attachmentPresent=false projectRetrievalSkipped=false")
                 }

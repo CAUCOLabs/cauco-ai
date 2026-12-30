@@ -32,6 +32,7 @@ final class DocumentIndexService {
 
     func index(_ attachment: ChatAttachment, conversationID: UUID) throws {
         try remove(documentID: attachment.id, conversationID: conversationID)
+        if let sourcePath = attachment.archivePath, LocalProjectWorkspace.isExcludedPath(sourcePath) { return }
         let chunks = Self.chunk(attachment.content, size: chunkSize)
         for (index, chunk) in chunks.enumerated() {
             try insert(conversationID: conversationID, documentID: attachment.id, filename: attachment.filename, sourcePath: attachment.archivePath, fragmentIndex: index, content: chunk)
@@ -44,7 +45,7 @@ final class DocumentIndexService {
         try execute("BEGIN IMMEDIATE TRANSACTION;")
         do {
             try removeConversation(projectID)
-            for (file, attachment) in attachments {
+            for (file, attachment) in attachments where !LocalProjectWorkspace.isExcludedPath(file.relativePath) {
                 let value = ChatAttachment(id: attachment.id, filename: file.relativePath, contentType: attachment.contentType, content: attachment.content, archivePath: file.relativePath)
                 for (index, chunk) in Self.chunk(value.content, size: chunkSize).enumerated() { try insert(conversationID: projectID, documentID: value.id, filename: value.filename, sourcePath: value.archivePath, fragmentIndex: index, content: chunk) }
                 try execute("INSERT INTO fragments_fts(rowid, filename, source_path, content) SELECT id, filename, COALESCE(source_path, ''), content FROM fragments WHERE conversation_id = '\(escape(projectID.uuidString))' AND document_id = '\(escape(value.id.uuidString))';")
@@ -65,7 +66,7 @@ final class DocumentIndexService {
     }
 
     func search(_ query: String, conversationID: UUID, limit: Int = 8, productionFirst: Bool = false, maxFragmentsPerFile: Int = 2) throws -> [IndexedFragment] {
-        let sql = "SELECT f.id,f.conversation_id,f.document_id,f.filename,f.source_path,f.fragment_index,f.content,x.rank FROM fragments_fts x JOIN fragments f ON f.id=x.rowid WHERE f.conversation_id=? AND fragments_fts MATCH ? ORDER BY rank LIMIT ?;"
+        let sql = "SELECT f.id,f.conversation_id,f.document_id,f.filename,f.source_path,f.fragment_index,f.content,x.rank FROM fragments_fts x JOIN fragments f ON f.id=x.rowid WHERE f.conversation_id=? AND (f.source_path IS NULL OR (f.source_path NOT LIKE '_local/%' AND f.source_path NOT LIKE '%/_local/%')) AND fragments_fts MATCH ? ORDER BY rank LIMIT ?;"
         var stmt: OpaquePointer?; guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw error() }; defer { sqlite3_finalize(stmt) }
         let match = Self.effectiveFTSQuery(query)
         bind(stmt, 1, conversationID.uuidString); bind(stmt, 2, match); sqlite3_bind_int(stmt, 3, Int32(productionFirst ? max(limit * 8, 128) : limit))

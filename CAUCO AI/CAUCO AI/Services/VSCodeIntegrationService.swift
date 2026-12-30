@@ -19,6 +19,12 @@ struct VSCodeContext: Codable, Equatable {
     let selectionEndLine: Int?
     let selectionEndCharacter: Int?
 
+    var hasSelection: Bool {
+        if !selection.isEmpty { return true }
+        guard let sl = selectionStartLine, let sc = selectionStartCharacter, let el = selectionEndLine, let ec = selectionEndCharacter else { return false }
+        return sl != el || sc != ec
+    }
+
     init(workspaceName: String, workspaceRoot: String, filePath: String?, language: String?, selection: String, document: String, documentURI: String? = nil, documentVersion: Int? = nil, selectionStartLine: Int? = nil, selectionStartCharacter: Int? = nil, selectionEndLine: Int? = nil, selectionEndCharacter: Int? = nil) {
         self.workspaceName = workspaceName; self.workspaceRoot = workspaceRoot; self.filePath = filePath; self.language = language; self.selection = selection; self.document = document
         self.documentURI = documentURI; self.documentVersion = documentVersion; self.selectionStartLine = selectionStartLine; self.selectionStartCharacter = selectionStartCharacter; self.selectionEndLine = selectionEndLine; self.selectionEndCharacter = selectionEndCharacter
@@ -27,11 +33,11 @@ struct VSCodeContext: Codable, Equatable {
     private enum CodingKeys: String, CodingKey { case workspaceName, workspaceRoot, filePath, language, selection, document, documentURI, documentVersion, selectionStartLine, selectionStartCharacter, selectionEndLine, selectionEndCharacter }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(workspaceName: try c.decode(String.self, forKey: .workspaceName), workspaceRoot: try c.decode(String.self, forKey: .workspaceRoot), filePath: try c.decodeIfPresent(String.self, forKey: .filePath), language: try c.decodeIfPresent(String.self, forKey: .language), selection: try c.decode(String.self, forKey: .selection), document: try c.decode(String.self, forKey: .document), documentURI: try c.decodeIfPresent(String.self, forKey: .documentURI), documentVersion: try c.decodeIfPresent(Int.self, forKey: .documentVersion), selectionStartLine: try c.decodeIfPresent(Int.self, forKey: .selectionStartLine), selectionStartCharacter: try c.decodeIfPresent(Int.self, forKey: .selectionStartCharacter), selectionEndLine: try c.decodeIfPresent(Int.self, forKey: .selectionEndLine), selectionEndCharacter: try c.decodeIfPresent(Int.self, forKey: .selectionEndCharacter))
+        self.init(workspaceName: try c.decode(String.self, forKey: .workspaceName), workspaceRoot: try c.decode(String.self, forKey: .workspaceRoot), filePath: try c.decodeIfPresent(String.self, forKey: .filePath), language: try c.decodeIfPresent(String.self, forKey: .language), selection: try c.decodeIfPresent(String.self, forKey: .selection) ?? "", document: try c.decodeIfPresent(String.self, forKey: .document) ?? "", documentURI: try c.decodeIfPresent(String.self, forKey: .documentURI), documentVersion: try c.decodeIfPresent(Int.self, forKey: .documentVersion), selectionStartLine: try c.decodeIfPresent(Int.self, forKey: .selectionStartLine), selectionStartCharacter: try c.decodeIfPresent(Int.self, forKey: .selectionStartCharacter), selectionEndLine: try c.decodeIfPresent(Int.self, forKey: .selectionEndLine), selectionEndCharacter: try c.decodeIfPresent(Int.self, forKey: .selectionEndCharacter))
     }
 
     var chatAttachment: ChatAttachment {
-        let selected = !selection.isEmpty
+        let selected = hasSelection
         let source = selected ? selection : document
         let path = filePath ?? "(untitled)"
         let languageName = language ?? "unknown"
@@ -137,7 +143,7 @@ final class VSCodeIntegrationService: ObservableObject {
         activeID == expiredID && activeGeneration == expiredGeneration
     }
 
-    func proposeEdit(conversationID: UUID, uri: String, version: Int, startLine: Int, startCharacter: Int, endLine: Int, endCharacter: Int, originalHash: String, replacement: String, permission: VSCodeEditPermission, authorizedWorkspaceRoot: String?) async -> EditProposalOutcome {
+    func proposeEdit(conversationID: UUID, uri: String, version: Int, startLine: Int, startCharacter: Int, endLine: Int, endCharacter: Int, originalHash: String, replacement: String, permission: VSCodeEditPermission, authorizedWorkspaceRoot: String?, freshWorkspaceRoot: String?) async -> EditProposalOutcome {
         guard authenticatedConnection != nil, pendingProposal == nil else { sendLogger.error("proposal rejected before send: busy or disconnected"); return .failed("VS Code is not ready for another edit.") }
         let id = UUID(); let generation = connectionGeneration
         return await withCheckedContinuation { continuation in
@@ -145,7 +151,7 @@ final class VSCodeIntegrationService: ObservableObject {
                 try? await Task.sleep(for: .seconds(120)); guard !Task.isCancelled else { return }; self?.expireProposal(id: id, generation: generation)
             }
             pendingProposal = PendingEditorProposal(id: id, conversationID: conversationID, connectionGeneration: generation, documentURI: uri, documentVersion: version, startLine: startLine, startCharacter: startCharacter, endLine: endLine, endCharacter: endCharacter, originalTextHash: originalHash, replacementText: replacement, continuation: continuation, timeoutTask: timeout)
-            send(["type": "edit_proposal", "requestId": id.uuidString, "documentURI": uri, "documentVersion": String(version), "startLine": String(startLine), "startCharacter": String(startCharacter), "endLine": String(endLine), "endCharacter": String(endCharacter), "originalHash": originalHash, "replacementText": replacement, "approvalMode": permission == .allowWorkspaceEdits ? "authorized" : "ask", "authorizedWorkspaceRoot": authorizedWorkspaceRoot ?? "", "workspaceRoot": context?.workspaceRoot ?? ""]) { [weak self] error in
+            send(["type": "edit_proposal", "requestId": id.uuidString, "documentURI": uri, "documentVersion": String(version), "startLine": String(startLine), "startCharacter": String(startCharacter), "endLine": String(endLine), "endCharacter": String(endCharacter), "originalHash": originalHash, "replacementText": replacement, "approvalMode": permission == .allowWorkspaceEdits ? "authorized" : "ask", "authorizedWorkspaceRoot": authorizedWorkspaceRoot ?? "", "workspaceRoot": freshWorkspaceRoot ?? ""]) { [weak self] error in
                 if let error { self?.sendLogger.error("proposal send failed requestId=\(id.uuidString, privacy: .public) error=\(String(describing: error), privacy: .public)"); self?.finishProposal(.failed("Unable to send the edit proposal to VS Code.")) }
             }
         }
@@ -164,7 +170,7 @@ final class VSCodeIntegrationService: ObservableObject {
         guard let port else { status = "Listener is still starting…"; return }
         var components = URLComponents()
         components.scheme = "vscode"
-        components.host = "undefined_publisher.cauco-local-context"
+        components.host = "CAUCOLabs.cauco-ai-connect"
         components.path = "/connect"
         components.queryItems = [URLQueryItem(name: "endpoint", value: "127.0.0.1:\(port)"), URLQueryItem(name: "token", value: token)]
         guard let url = components.url, NSWorkspace.shared.open(url) else {
@@ -259,9 +265,13 @@ final class VSCodeIntegrationService: ObservableObject {
                             self.authenticatedConnection = connection
                             self.status = "VS Code connected"
                         }
-                        if message.type == "context", let context = message.context {
+                        if (message.type == "context" || message.type == "editor_metadata"), let context = message.context {
                             self.context = context
                             self.status = "VS Code connected"
+                            if message.type == "editor_metadata" {
+                                let basename = context.filePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "(none)"
+                                self.sendLogger.info("EDITOR_METADATA document=\(basename, privacy: .public) selection=\(context.hasSelection ? "selection" : "document", privacy: .public) outcome=assigned")
+                            }
                             if let requestID = message.requestId, let id = UUID(uuidString: requestID), self.pendingRequest?.id == id {
                                 self.sendLogger.info("requestFreshContext requestId=\(id.uuidString, privacy: .public) received and matched")
                                 self.finishPending(.success(context))
@@ -304,7 +314,7 @@ final class VSCodeIntegrationService: ObservableObject {
 
     private func send(_ payload: [String: String], completion: @escaping (Error?) -> Void = { _ in }) {
         guard let connection = authenticatedConnection ?? self.connection,
-              let data = try? JSONSerialization.data(withJSONObject: payload), data.count <= maxMessageBytes else {
+              let data = try? JSONSerialization.data(withJSONObject: payload.merging(["token": token]) { _, fresh in fresh }), data.count <= maxMessageBytes else {
             completion(VSCodeIntegrationError.disconnected); return
         }
         connection.send(content: data + Data([10]), completion: .contentProcessed { result in

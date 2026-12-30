@@ -3,6 +3,19 @@ import Testing
 @testable import CAUCO_AI
 
 struct LocalProjectWorkspaceTests {
+    @Test func workspaceEditAuthorizationPersistsAcrossConversationChanges() {
+        let suite = UserDefaults(suiteName: "CAUCO-AI-permission-regression-\(UUID().uuidString)")!
+        let first = AppSettings(defaults: suite)
+        first.vscodeEditPermission = .allowWorkspaceEdits
+        first.authorizedVSCodeWorkspaceRoot = "/tmp/demo"
+        let afterConversationChange = AppSettings(defaults: suite)
+        #expect(afterConversationChange.vscodeEditPermission == .allowWorkspaceEdits)
+        #expect(afterConversationChange.authorizedVSCodeWorkspaceRoot == "/tmp/demo")
+        afterConversationChange.vscodeEditPermission = .askBeforeEditing
+        afterConversationChange.authorizedVSCodeWorkspaceRoot = nil
+        #expect(AppSettings(defaults: suite).authorizedVSCodeWorkspaceRoot == nil)
+    }
+
     @Test func automaticRoutingSupportsEnglishAndSpanishExplicitEdits() {
         #expect(automaticComposerIntent("replace the selected expression", hasEditorContext: true) == .explicitEdit)
         #expect(automaticComposerIntent("reemplaza la expresión seleccionada", hasEditorContext: true) == .explicitEdit)
@@ -79,9 +92,11 @@ struct LocalProjectWorkspaceTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("CAUCO-project-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root.appendingPathComponent("Sources"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("node_modules"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("_local"), withIntermediateDirectories: true)
         try Data("func answer() -> Int { 42 }\n".utf8).write(to: root.appendingPathComponent("Sources/main.swift"))
         try Data("TOKEN=secret\n".utf8).write(to: root.appendingPathComponent(".env"))
         try Data("ignored\n".utf8).write(to: root.appendingPathComponent("node_modules/ignored.js"))
+        try Data("private backup\n".utf8).write(to: root.appendingPathComponent("_local/backup.txt"))
         return root
     }
 
@@ -97,6 +112,19 @@ struct LocalProjectWorkspaceTests {
         let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
         let workspace = try LocalProjectWorkspace(root: root)
         #expect(throws: LocalProjectWorkspaceError.self) { try workspace.safeURL("../outside.swift") }
+    }
+
+    @Test func localDirectoryIsExcludedFromManifestReadsAndIndexRetrieval() throws {
+        let root = try fixture(); defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = try LocalProjectWorkspace(root: root)
+        let manifest = try workspace.manifest()
+        #expect(!manifest.files.contains { $0.relativePath.hasPrefix("_local/") })
+        #expect(throws: LocalProjectWorkspaceError.self) { try workspace.read(relativePath: "_local/backup.txt") }
+        let index = try DocumentIndexService(url: root.appendingPathComponent("privacy-index.sqlite"))
+        let id = UUID()
+        let privateAttachment = ChatAttachment(id: UUID(), filename: "_local/backup.txt", contentType: "public.text", content: "private backup", archivePath: "_local/backup.txt")
+        try index.index(privateAttachment, conversationID: id)
+        #expect(try index.search("private backup", conversationID: id).isEmpty)
     }
 
     @Test func safePathRejectsSymlinkEscapeAndExactRoleNamesAreNotTests() throws {

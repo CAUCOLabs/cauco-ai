@@ -6,10 +6,18 @@ let socket;
 let token;
 let output;
 let proposal;
+let pairingEndpoint;
+let reconnectTimer;
+let reconnectAttempts = 0;
+let explicitDisconnect = false;
+const maxReconnectAttempts = 3;
 const proposalScheme = 'cauco-proposal';
 
 function canonicalPath(value) { return require('fs').realpathSync.native(value); }
 function isWithin(root, file) { return file === root || file.startsWith(root.endsWith(require('path').sep) ? root : root + require('path').sep); }
+function isActionableDocument(document) {
+  return !!document && document.uri && document.uri.scheme === 'file' && document.uri.scheme !== proposalScheme && document.languageId !== 'Log';
+}
 function authorizedProposal(document, request) {
   if (request.approvalMode !== 'authorized') return false;
   const folder = vscode.workspace.getWorkspaceFolder(document.uri);
@@ -24,7 +32,7 @@ function authorizedProposal(document, request) {
 }
 
 function activate(context) {
-  output = vscode.window.createOutputChannel('CAUCO AI Local Context');
+  output = vscode.window.createOutputChannel('CAUCO AI Connect');
   output.appendLine('Activated');
   context.subscriptions.push(output);
   context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider(proposalScheme, { provideTextDocumentContent(uri) { return proposal && uri.toString() === proposal.uri ? proposal.proposedDocument : ''; } }));
@@ -33,6 +41,16 @@ function activate(context) {
       sendResult(socket, proposal.id, 'stale', 'Document closed.'); proposal = undefined;
     }
   }));
+  const publish = () => {
+    const editor = vscode.window.activeTextEditor;
+    const document = editor && isActionableDocument(editor.document) ? editor.document : undefined;
+    output.appendLine(`Editor event type=active-or-selection document=${document ? require('path').basename(document.uri.fsPath) : '(none)'} selection=${editor && !editor.selection.isEmpty ? 'selection' : 'document'} outcome=callback`);
+    sendEditorMetadata();
+  };
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(publish));
+  context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(publish));
+  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(publish));
+  context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(publish));
   context.subscriptions.push(vscode.commands.registerCommand('cauco.connect', connect));
   context.subscriptions.push(vscode.commands.registerCommand('cauco.disconnect', disconnect));
   context.subscriptions.push(vscode.window.registerUriHandler({ handleUri(uri) {
@@ -43,7 +61,7 @@ function activate(context) {
 }
 
 async function connect(endpoint, suppliedToken) {
-  if (socket) disconnect();
+  if (socket) closeSocket(false);
   endpoint = endpoint || await vscode.window.showInputBox({ prompt: 'CAUCO pairing address (127.0.0.1:PORT)', placeHolder: '127.0.0.1:12345' });
   if (!endpoint) return;
   suppliedToken = suppliedToken || await vscode.window.showInputBox({ prompt: 'CAUCO session token', password: true, ignoreFocusOut: true });
@@ -51,8 +69,11 @@ async function connect(endpoint, suppliedToken) {
   const match = /^(127\.0\.0\.1):(\d+)$/.exec(endpoint.trim());
   if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) { vscode.window.showErrorMessage('CAUCO requires an IPv4 loopback address and valid port.'); return; }
   token = suppliedToken;
+  pairingEndpoint = { host: match[1], port: Number(match[2]) };
+  explicitDisconnect = false;
+  reconnectAttempts = 0;
   output.appendLine(`Connecting to ${match[1]}:${match[2]}`);
-  const currentSocket = net.createConnection({ host: match[1], port: Number(match[2]) });
+  const currentSocket = net.createConnection(pairingEndpoint);
   socket = currentSocket;
   currentSocket.setEncoding('utf8');
   let buffer = '';
@@ -63,6 +84,7 @@ async function connect(endpoint, suppliedToken) {
     while ((newline = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
       let request; try { request = JSON.parse(line); } catch { disconnect(); return; }
+      if (request.token !== token) { output.appendLine('Authentication failed'); closeSocket(true); return; }
       if (request.type === 'context_request') {
         const requestId = request.requestId ?? request.requestID;
         output.appendLine(`Context request received requestId=${requestId || '(none)'}`);
@@ -82,7 +104,7 @@ async function connect(endpoint, suppliedToken) {
   });
   currentSocket.on('error', error => {
     output.appendLine(`Connection error: ${error.code || error.message}`);
-    if (socket === currentSocket) disconnect();
+    if (socket === currentSocket) handleUnexpectedLoss(currentSocket);
   });
   currentSocket.on('close', () => {
     if (socket !== currentSocket) return;
@@ -90,8 +112,34 @@ async function connect(endpoint, suppliedToken) {
     socket = undefined;
     vscode.window.setStatusBarMessage('CAUCO AI disconnected', 3000);
     output.appendLine('Disconnected');
+    if (!explicitDisconnect && token && pairingEndpoint) scheduleReconnect();
   });
-  currentSocket.on('connect', () => { vscode.window.setStatusBarMessage('CAUCO AI connected', 3000); output.appendLine('Connected'); });
+  currentSocket.on('connect', () => { vscode.window.setStatusBarMessage('CAUCO AI connected', 3000); output.appendLine('Connected'); sendEditorMetadata(currentSocket); });
+}
+
+function sendEditorMetadata(connection = socket) {
+  if (!connection || connection !== socket || !token) {
+    if (output) output.appendLine('Editor metadata event document=(none) selection=document outcome=not-sent');
+    return;
+  }
+  const editor = vscode.window.activeTextEditor;
+  const document = editor && isActionableDocument(editor.document) ? editor.document : undefined;
+  const selection = editor ? editor.selection : undefined;
+  const workspace = document ? vscode.workspace.getWorkspaceFolder(document.uri) : undefined;
+  const metadata = { type: 'editor_metadata', token, context: {
+    workspaceName: workspace ? workspace.name : '', workspaceRoot: workspace ? workspace.uri.fsPath : '',
+    documentURI: document ? document.uri.toString() : null, documentVersion: document ? document.version : null,
+    filePath: document ? document.uri.fsPath : null, language: document ? document.languageId : null,
+    selectionStartLine: selection ? selection.start.line : null, selectionStartCharacter: selection ? selection.start.character : null,
+    selectionEndLine: selection ? selection.end.line : null, selectionEndCharacter: selection ? selection.end.character : null,
+    selection: '', document: ''
+  }};
+  const basename = document ? require('path').basename(document.uri.fsPath) : '(none)';
+  const mode = selection && !selection.isEmpty ? 'selection' : 'document';
+  output.appendLine(`Editor metadata document=${basename} selection=${mode} outcome=transmitting`);
+  connection.write(JSON.stringify(metadata) + '\n', error => {
+    output.appendLine(`Editor metadata document=${basename} selection=${mode} outcome=${error ? 'send-failed' : 'sent'}`);
+  });
 }
 
 function sendContext(connection, requestId, request = {}) {
@@ -101,13 +149,15 @@ function sendContext(connection, requestId, request = {}) {
     return;
   }
   let editor = vscode.window.activeTextEditor;
-  let document = editor && editor.document;
+  let document = editor && isActionableDocument(editor.document) ? editor.document : undefined;
+  if (!document) editor = undefined;
   let selection = editor ? document.getText(editor.selection) : '';
   if (request.targetURI) {
     const coordinates = ['startLine', 'startCharacter', 'endLine', 'endCharacter'].map(key => Number(request[key]));
     if (coordinates.some(value => !Number.isInteger(value) || value < 0) || !Number.isInteger(Number(request.targetVersion)) || typeof request.originalHash !== 'string') return sendContextError(connection, requestId, 'The targeted VS Code request is malformed.');
     document = vscode.workspace.textDocuments.find(item => item.uri.toString() === request.targetURI);
     if (!document) return sendContextError(connection, requestId, 'The attached VS Code document is closed.');
+    if (!isActionableDocument(document)) return sendContextError(connection, requestId, 'The targeted VS Code document is not editable.');
     const targetRange = new vscode.Range(coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
     if (!document.validatePosition(targetRange.start).isEqual(targetRange.start) || !document.validatePosition(targetRange.end).isEqual(targetRange.end) || targetRange.isEmpty) return sendContextError(connection, requestId, 'The attached VS Code range is invalid.');
     if (document.version !== Number(request.targetVersion)) return sendContextError(connection, requestId, 'The attached VS Code document changed. Attach the selection again.');
@@ -143,7 +193,7 @@ async function receiveProposal(connection, request) {
   if (proposal) return sendResult(connection, request.requestId, 'rejected', 'Another edit proposal is already pending.');
   const document = vscode.workspace.textDocuments.find(item => item.uri.toString() === request.documentURI);
   const uri = document && document.uri.toString();
-  const valid = document && request.documentURI === uri && document.version === Number(request.documentVersion) && document.uri.scheme === 'file';
+  const valid = document && request.documentURI === uri && document.version === Number(request.documentVersion) && isActionableDocument(document);
   if (!valid) { output.appendLine(`Proposal validation failed requestId=${requestId}`); return sendResult(connection, request.requestId, 'stale', 'Document changed or unsupported.'); }
   if (request.approvalMode === 'readOnly') return sendResult(connection, request.requestId, 'rejected', 'VS Code editing is disabled.');
   const authorized = authorizedProposal(document, request);
@@ -191,6 +241,25 @@ function sendResult(connection, requestId, status, message) {
   connection.write(JSON.stringify({ type: 'edit_result', token, requestId, status, message }) + '\n');
 }
 
-function disconnect() { proposal = undefined; if (socket) { socket.destroy(); socket = undefined; } token = undefined; }
+function scheduleReconnect() {
+  if (reconnectTimer || reconnectAttempts >= maxReconnectAttempts || explicitDisconnect || !token || !pairingEndpoint) return;
+  const delay = 500 * (2 ** reconnectAttempts++);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    if (!explicitDisconnect && token && pairingEndpoint) connect(`${pairingEndpoint.host}:${pairingEndpoint.port}`, token);
+  }, delay);
+}
+function handleUnexpectedLoss(connection) {
+  if (socket !== connection) return;
+  closeSocket(false);
+  scheduleReconnect();
+}
+function closeSocket(invalidateCredentials) {
+  proposal = undefined;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = undefined; }
+  if (socket) { const current = socket; socket = undefined; current.destroy(); }
+  if (invalidateCredentials) { token = undefined; pairingEndpoint = undefined; explicitDisconnect = true; reconnectAttempts = 0; }
+}
+function disconnect() { explicitDisconnect = true; closeSocket(true); }
 function deactivate() { disconnect(); }
-module.exports = { activate, deactivate, __test: { receiveProposal, sendContext, setSocket(connection) { socket = connection; }, setOutput(channel) { output = channel; }, cancelProposal(id) { if (proposal && proposal.id === id) proposal = undefined; } } };
+module.exports = { activate, deactivate, __test: { receiveProposal, sendContext, sendEditorMetadata, setSocket(connection) { socket = connection; }, setToken(value) { token = value; }, setOutput(channel) { output = channel; }, cancelProposal(id) { if (proposal && proposal.id === id) proposal = undefined; } } };
