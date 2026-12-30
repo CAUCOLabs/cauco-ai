@@ -40,7 +40,7 @@ Connect CAUCO AI to VS Code, attach an active document or selection, and ask que
 
 ## Download and VS Code installation
 
-The current v0.1.0 Developer Preview native application is available as source code under the Apache License 2.0. A signed and notarized macOS DMG is planned for a future release once Developer ID signing and notarization are available.
+The current v0.2.0 Developer Preview native application is available as source code under the Apache License 2.0. A signed and notarized macOS DMG is planned for a future release once Developer ID signing and notarization are available.
 
 Install CAUCO AI Connect from the VS Code Extensions panel by searching for **CAUCO AI Connect**, published by CAUCO Labs. You can also install it from the command line:
 
@@ -48,7 +48,7 @@ Install CAUCO AI Connect from the VS Code Extensions panel by searching for **CA
 code --install-extension CAUCOLabs.cauco-ai-connect
 ```
 
-The extension requires a compatible native CAUCO AI build from this current repository. The original v0.1.0 native application release predates this integration and is not compatible with CAUCO AI Connect.
+The extension requires a compatible native CAUCO AI v0.2.0 Developer Preview build from this current repository. The original v0.1.0 native application release predates this integration and is not compatible with CAUCO AI Connect.
 
 ## Requirements
 
